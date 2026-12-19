@@ -16,12 +16,18 @@ terraform {
     }
   }
 
-  # Remote state: never keep tfstate on a laptop. It holds the Cloud SQL
-  # instance name and every resource id. Bootstrap the bucket by hand once
-  # (see docs/GCP-TERRAFORM.md §2) then uncomment:
+  # Remote state: never keep tfstate on a laptop, and never on a Cloud Shell home
+  # directory that gets recycled mid-apply. It holds the Cloud SQL instance name
+  # and every resource id.
+  #
+  # Bootstrap the bucket by hand once (docs/GCP-TERRAFORM.md §2), then uncomment
+  # and set `bucket` to the name you actually created — by convention
+  # "<your-project-id>-tfstate". GCS bucket names are globally unique, so a
+  # generic name such as "campusdesk-tfstate" is already owned by someone else
+  # and `terraform init` will fail with a permissions error that looks like a bug.
   #
   # backend "gcs" {
-  #   bucket = "campusdesk-tfstate"
-  #   prefix = "prod"
+  #   bucket = "REPLACE-WITH-YOUR-PROJECT-ID-tfstate"
+  #   prefix = "prod" # matches var.environment
   # }
 }

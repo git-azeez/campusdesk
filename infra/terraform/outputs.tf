@@ -47,7 +47,12 @@ output "super_admin_password_secret" {
   value       = "gcloud secrets versions access latest --secret=${local.name}-super-admin-password --project=${var.project_id}"
 }
 
+output "first_deploy_command" {
+  description = "Run this ONCE after the first apply. The GitHub trigger only fires on a push, so a brand-new project has no images until you submit the full pipeline by hand."
+  value       = "gcloud builds submit --config=cloudbuild.yaml --substitutions=_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_REGION=${var.region},_DOMAIN=${var.domain} --project=${var.project_id} ."
+}
+
 output "deploy_command" {
-  description = "Manual re-deploy of the current images without a new build."
-  value       = "gcloud builds submit --config=cloudbuild.deploy.yaml --project=${var.project_id} ."
+  description = "Re-deploy images that already exist in the registry, without building or testing. Needs a prior successful build — on a fresh project use first_deploy_command instead, because this one asserts the tag exists and fails fast if it does not."
+  value       = "gcloud builds submit --config=cloudbuild.deploy.yaml --substitutions=_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_REGION=${var.region},_DOMAIN=${var.domain} --project=${var.project_id} ."
 }

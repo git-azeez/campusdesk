@@ -62,6 +62,41 @@ on the marketing site. Do not change the region without also changing that copy.
 
 ## 2. Bootstrap the state backend
 
+### Running from Cloud Shell
+
+Cloud Shell is the right place to do this one-off apply: `gcloud` is already
+authenticated as you, and the repo clone lives in a 5 GB persistent home
+directory.
+
+Two things about it change the procedure:
+
+- **The GCS backend below is mandatory, not optional.** Cloud Shell's VM is
+  recycled when the session ends. If you `terraform apply` with state on the
+  local disk and the session dies, you lose the only record of what was created —
+  the next apply tries to create everything again and fails on resources with
+  globally unique names.
+- **Check `terraform version` before you start.** The module requires >= 1.6.
+  Cloud Shell normally has a current build preinstalled; if it is missing,
+  `sudo apt-get update && sudo apt-get install -y terraform` or download the
+  binary from releases.hashicorp.com.
+
+The session also idles out after roughly 20 minutes. A running `terraform apply`
+keeps it alive, but do not close the tab during the 5–10 minute apply, and if you
+step away mid-run, re-check with `gcloud sql instances list` rather than assuming
+it finished.
+
+```bash
+git clone https://github.com/git-azeez/campusdesk.git
+cd campusdesk
+terraform version && gcloud auth list
+```
+
+Then continue below. Everything after this point assumes you are in the cloned
+repo — `gcloud builds submit` uploads the *current directory*, so run it from the
+repository root.
+
+### Create the project and the state bucket
+
 Terraform state contains resource ids and the Cloud SQL connection name. Keep it
 off your laptop. This is the one step that cannot be automated by Terraform
 itself, because the bucket has to exist before Terraform can use it as a backend.
@@ -122,6 +157,36 @@ The three triggers need the Cloud Build GitHub App installed on
 
 If you skip this, the trigger resources fail with a permissions error and nothing
 else is affected.
+
+### The first deployment
+
+`terraform apply` provisions infrastructure. **It does not deploy the app.** The
+trigger fires on a push to `main`, and you will not push again immediately after
+applying, so a fresh project has no images in Artifact Registry and a VM with no
+containers running.
+
+Do DNS (§4) *before* the first build, not after: the pipeline's last stage runs
+`scripts/smoke.sh` against `https://campusdesk.eu`, so a build submitted while
+the domain still points nowhere deploys correctly and then reports red.
+
+```bash
+terraform output vm_public_ip          # create the A records (§4), then:
+dig +short campusdesk.eu A             # must return that IP
+
+terraform output first_deploy_command  # prints the exact command, substitutions filled in
+gcloud builds submit --config=cloudbuild.yaml \
+  --substitutions=_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_REGION=us-west1,_DOMAIN=campusdesk.eu \
+  --project="$PROJECT_ID" .
+```
+
+That one run does the whole thing: gate (lint, typecheck, unit, database-backed
+e2e) → build both images → push with an immutable tag → copy the runtime files to
+the VM over IAP → `prisma migrate deploy` → roll out → smoke the live URL. It
+takes roughly 10–15 minutes. After that, every push to `main` repeats it
+automatically.
+
+Do **not** use `terraform output deploy_command` for this first run — that is the
+rollback path, and it asserts the tag already exists, which it does not yet.
 
 ---
 

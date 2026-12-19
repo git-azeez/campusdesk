@@ -202,7 +202,16 @@ terraform init && terraform plan -out=tf.plan && terraform apply tf.plan
 Two prerequisites Terraform cannot do for you: install the
 [Cloud Build GitHub App](https://github.com/apps/google-cloud-build) on this
 repository, and create the state bucket then uncomment the `backend "gcs"` block
-in `infra/terraform/versions.tf` (`docs/GCP-TERRAFORM.md` §2).
+in `infra/terraform/versions.tf` (`docs/GCP-TERRAFORM.md` §2). If you are applying
+from Cloud Shell, that state bucket is mandatory rather than advisable — the
+session's VM is recycled and local state would be lost with it.
+
+And the step everyone misses: **`terraform apply` does not deploy the app.** The
+trigger fires on a push, so a fresh project has no images and a VM with nothing
+running. Point DNS at the VM first, then submit the pipeline once by hand —
+`terraform output first_deploy_command` prints it with the substitutions filled
+in. DNS has to come first because the pipeline's last stage smokes the live
+domain and would report red otherwise (`docs/GCP-TERRAFORM.md` §3).
 
 **This path costs roughly USD 30–40/month**, almost entirely Cloud SQL
 (`db-g1-small`, which has no free tier). The breakdown, and how to reduce it, is
