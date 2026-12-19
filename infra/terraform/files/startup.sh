@@ -89,7 +89,10 @@ if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
 fi
 
 # --- 5. application layout ----------------------------------------------------
-mkdir -p "$APP_DIR/uploads" /var/backups/campusdesk
+# No host directory for uploads: docker-compose.gcp.yml mounts them as the `uploads`
+# named volume, which lives under /var/lib/docker on the boot disk and is therefore
+# already covered by the daily snapshot policy in vm.tf.
+mkdir -p /var/backups/campusdesk
 chmod 750 "$APP_DIR"
 
 # --- 6. registry auth ---------------------------------------------------------
@@ -150,18 +153,31 @@ chmod 700 "$APP_DIR/render-env.sh"
 # --- 8. backups ---------------------------------------------------------------
 # Cloud SQL takes its own automated backups with PITR. This adds an off-box
 # pg_dump so a catastrophic instance deletion still leaves a portable archive.
+#
+# backup.sh is not written by this script: it is shipped by the `ship-runtime-files`
+# stage of cloudbuild.yaml over IAP SSH. Until the first pipeline run the file is
+# absent, and there is nothing to dump anyway — the database stays empty until
+# that same run executes `prisma migrate deploy`. The `-x` guard keeps those
+# nights out of the log instead of recording a spurious failure.
 cat > /etc/cron.d/campusdesk-backup <<CRONEOF
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-15 3 * * * root $APP_DIR/backup.sh >> /var/backups/campusdesk/backup.log 2>&1
+15 3 * * * root [ -x $APP_DIR/backup.sh ] && $APP_DIR/backup.sh >> /var/backups/campusdesk/backup.log 2>&1
 CRONEOF
 chmod 644 /etc/cron.d/campusdesk-backup
 
 # Weekly image/volume prune: a 30 GB disk fills with dangling build layers fast.
+#
+# `--volumes=false` is deliberate and must not be "tidied up". What fills the disk
+# is build cache, not volumes, and the `uploads` named volume holds every student
+# attachment. `docker system prune --volumes` deletes any volume not currently
+# referenced by a container, and a deploy recreates containers — so a prune that
+# lands mid-rollout destroys uploaded files permanently. Cloud SQL backs up the
+# database; nothing backs up that volume.
 cat > /etc/cron.d/campusdesk-prune <<CRONEOF
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-30 4 * * 0 root docker system prune -af --volumes --filter "until=168h" >/dev/null 2>&1
+30 4 * * 0 root docker system prune -af --volumes=false --filter "until=168h" >/var/log/campusdesk-prune.log 2>&1
 CRONEOF
 chmod 644 /etc/cron.d/campusdesk-prune
 
