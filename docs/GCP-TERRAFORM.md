@@ -1,13 +1,17 @@
 # CampusDesk on GCP — Terraform and Cloud Build
 
-This is the managed-database path: an `e2-micro` VM running the containers, with
-**Cloud SQL for Postgres** as the database and **Cloud Build** deploying on every
-push to `main`.
+**This is the path campusdesk.eu deploys.** An `e2-micro` VM running the web and
+API containers, with **Cloud SQL for Postgres** as the database and **Cloud
+Build** deploying on every push to `main`. The split is deliberate: the database
+gets managed backups, point-in-time recovery and a private IP that never touches
+the internet, while the VM stays inside the Always Free tier because it no longer
+has to host Postgres or compile anything.
 
-For the zero-cost path (self-hosted Postgres in a container, images built on the
-VM, no Cloud Build) see [`DEPLOYMENT.md`](./DEPLOYMENT.md) and `infra/gcp/`. Both
-paths serve the same images and the same `Caddyfile`; only the database and the
-delivery mechanism differ.
+The zero-cost alternative (self-hosted Postgres in a container, images built on
+the VM, no Cloud Build) is in [`DEPLOYMENT.md`](./DEPLOYMENT.md) and `infra/gcp/`.
+Both paths serve the same images and the same `Caddyfile`; only the database and
+the delivery mechanism differ. Choose it only if ~USD 30–40/month is genuinely
+unavailable, because you then own replication, patching and recovery yourself.
 
 ---
 

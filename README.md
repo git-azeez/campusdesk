@@ -7,11 +7,18 @@ admissions, library and IT. Staff triage, assign and resolve them against SLAs.
 Administrators publish announcements, maintain a self-service knowledge base and
 read reporting. One deployment serves many institutions, each isolated by tenant.
 
-Built to run on a **single GCP `e2-micro` VM in the Always Free tier** with
-automatic HTTPS from Let's Encrypt. Two deployment paths are supported and they
-differ in price: **path B is $0/month**, with Postgres in a container on the VM;
-**path A is roughly USD 30–40/month**, because it uses Cloud SQL, which has no
-free tier. Read [Cost](#cost) before you choose.
+**Production topology.** The web and API tiers run on a **single GCP `e2-micro`
+VM** in the Always Free tier; **Postgres runs in Cloud SQL**, reachable only over
+the VPC's private IP with `sslmode=require`. Caddy on the VM terminates TLS with
+Let's Encrypt certificates it obtains and renews itself. Cloud Build builds the
+images on every push to `main`, deploys them over IAP SSH and runs the smoke
+suite against the live URL.
+
+That costs **roughly USD 30–40/month**, almost entirely Cloud SQL, which has no
+free tier — the breakdown is in [Cost](#cost). A second topology that runs
+Postgres in a container on the same VM is **$0/month** and is documented as
+[path B](docs/DEPLOYMENT.md); it is the fallback, not the default, because you
+then own replication, patching and recovery yourself.
 
 ---
 
@@ -164,20 +171,38 @@ npm run docker:prod     # compose -f docker-compose.yml -f docker-compose.prod.y
 
 ## Deploying to GCP
 
-Two supported topologies. Pick one; they share the same images and `Caddyfile`.
+**Path A is the topology this project deploys.** Path B is kept working and
+documented because it costs nothing, but it is the fallback. Both share the same
+images and the same `Caddyfile`.
 
-### A. Managed — Terraform + Cloud SQL + Cloud Build
+### A. Managed — Terraform + Cloud SQL + Cloud Build (chosen)
 
-Everything as code. `terraform apply` creates the VPC, private-IP Cloud SQL,
-Shielded VM, Secret Manager entries, backup bucket and Artifact Registry; Cloud
-Build then deploys on every push to `main` and runs the smoke suite against the
-live site. Full runbook: **[docs/GCP-TERRAFORM.md](docs/GCP-TERRAFORM.md)**.
+What runs where:
+
+| Tier | Host | Notes |
+| ---- | ---- | ----- |
+| Postgres 16 | **Cloud SQL** | `db-g1-small`, private IP only, no public address, PITR backups 03:00 |
+| NestJS API | **VM**, container | `127.0.0.1:4000`, capped at 320 MB |
+| Next.js web | **VM**, container | `127.0.0.1:3000`, capped at 280 MB |
+| Caddy edge | **VM**, container | the only container reachable from the internet, capped at 96 MB |
+
+Everything as code. `terraform apply` creates the VPC, the private service
+access range Cloud SQL peers into, the Shielded VM, Secret Manager entries, the
+backup bucket and Artifact Registry; Cloud Build then deploys on every push to
+`main` and runs the smoke suite against the live site. The VM never builds an
+image — it pulls one Cloud Build already tested. Full runbook:
+**[docs/GCP-TERRAFORM.md](docs/GCP-TERRAFORM.md)**.
 
 ```bash
 cd infra/terraform
 cp terraform.tfvars.example terraform.tfvars && $EDITOR terraform.tfvars
 terraform init && terraform plan -out=tf.plan && terraform apply tf.plan
 ```
+
+Two prerequisites Terraform cannot do for you: install the
+[Cloud Build GitHub App](https://github.com/apps/google-cloud-build) on this
+repository, and create the state bucket then uncomment the `backend "gcs"` block
+in `infra/terraform/versions.tf` (`docs/GCP-TERRAFORM.md` §2).
 
 **This path costs roughly USD 30–40/month**, almost entirely Cloud SQL
 (`db-g1-small`, which has no free tier). The breakdown, and how to reduce it, is
@@ -191,7 +216,7 @@ Pipelines:
 | `cloudbuild.preview.yaml` | pull request | lint, typecheck, unit + e2e. Deploys nothing |
 | `cloudbuild.deploy.yaml` | manual | deploy an existing immutable tag — the rollback path |
 
-### B. Zero-cost — self-hosted Postgres, build on the VM
+### B. Zero-cost fallback — self-hosted Postgres, build on the VM
 
 See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for the full runbook: VM
 creation, firewall, DNS, TLS, backups, upgrades and the cost breakdown.
@@ -273,45 +298,68 @@ no longer matching. The UAT counts were produced against a production build
 
 ## Cost
 
-| Item                                        | Cost      |
-| ------------------------------------------- | --------- |
-| e2-micro (2 shared vCPU, 1 GB) us-west1-a   | $0 (Always Free, 1 per project) |
-| 30 GB pd-standard boot disk                 | $0 (Always Free allowance)      |
-| External IP attached to a running VM        | $0        |
-| Egress to browsers                          | $0 (Always Free 1 GB/mo; typical traffic for a university portal is under this) |
-| Domain campusdesk.eu                        | already purchased               |
-| TLS certificate                             | $0 (Let's Encrypt via Caddy)    |
-| **Total — path B (self-hosted Postgres)**   | **$0/month**                    |
+Path A, the topology this project deploys:
 
-If you take **path A** instead (Terraform + Cloud SQL), add:
-
-| Item                                        | Cost      |
-| ------------------------------------------- | --------- |
+| Item                                         | Cost      |
+| -------------------------------------------- | --------- |
+| e2-micro (2 shared vCPU, 1 GB) us-west1-a    | $0 (Always Free, 1 per project) |
+| 30 GB pd-standard boot disk                  | $0 (Always Free allowance)      |
+| External IP attached to a running VM         | $0        |
+| Egress to browsers                           | $0 (Always Free 1 GB/mo; typical traffic for a university portal is under this) |
 | Cloud SQL `db-g1-small` + 10 GB SSD          | ~$27/month |
 | Cloud SQL backups beyond the free allowance  | ~$0–1     |
 | Artifact Registry beyond 0.5 GB              | ~$0–2     |
 | Cloud Build beyond 200 min/day               | ~$0–3     |
-| **Total — path A**                           | **~$30–40/month** |
+| Domain campusdesk.eu                         | already purchased |
+| TLS certificate                              | $0 (Let's Encrypt via Caddy) |
+| **Total — path A**                            | **~$30–40/month** |
 
-Two caveats worth knowing before you commit:
+Path B is the same stack with Postgres in a container on the VM instead of Cloud
+SQL, and with images built on the VM instead of in Cloud Build. Drop those four
+billed rows and it is **$0/month**:
+
+| Item                                        | Cost      |
+| ------------------------------------------- | --------- |
+| e2-micro + 30 GB boot disk + external IP    | $0 (Always Free) |
+| Egress to browsers                          | $0 (Always Free 1 GB/mo) |
+| Postgres in a container, `pg_dump` to GCS   | ~$0.01    |
+| Domain campusdesk.eu                        | already purchased |
+| TLS certificate                             | $0 (Let's Encrypt via Caddy) |
+| **Total — path B**                          | **$0/month** |
+
+Three caveats worth knowing before you commit:
 
 1. **Always Free compute exists only in `us-west1`, `us-central1` and `us-east1`.**
-   There is no free tier in `europe-*`. Serving an EU audience from a US region
-   adds ~80–100 ms of latency. Moving to `europe-west1` costs roughly **$7–9/month**
-   for e2-small + disk + egress. The scripts default to the free region; change
-   `REGION`/`ZONE` in `infra/gcp/setup-vm.sh` if you decide to pay.
-2. **1 GB RAM is tight.** The compose prod overrides cap Postgres at 256 MB, the
-   API at 320 MB, Next at 280 MB and Caddy at 96 MB, and `bootstrap.sh` adds a
-   2 GB swapfile. `next build` on the VM will use that swap and take 5–10 minutes.
-   This is the price of $0; it works, it is just not fast.
+   There is no free tier in `europe-*`, and Cloud SQL has no free tier anywhere.
+   Serving an EU audience from a US region adds ~80–100 ms of latency; moving the
+   VM to `europe-west1` costs roughly **$7–9/month** more. On path A a
+   `validation` block in `infra/terraform/variables.tf` rejects any other region,
+   so you must delete it deliberately to pay. On path B change `REGION`/`ZONE` in
+   `infra/gcp/setup-vm.sh`.
+2. **1 GB RAM is tight, and the two paths spend it differently.** On path A the
+   VM runs only api (320 MB), web (280 MB) and Caddy (96 MB) — the caps are in
+   `docker-compose.gcp.yml` — because Cloud SQL holds the database off-box and
+   Cloud Build does the compiling. That leaves ~300 MB for the OS, which is
+   comfortable. On path B the same VM also runs Postgres (256 MB) *and* executes
+   `next build`, which needs the 2 GB swapfile `infra/gcp/bootstrap.sh` creates
+   and takes 5–10 minutes. Both work; path B is the slow one.
+3. **Cloud SQL sets `statement_timeout` and `idle_in_transaction_session_timeout`
+   to 60 s** (`infra/terraform/cloudsql.tf`) so a runaway query cannot hold the
+   instance. `prisma migrate deploy` runs inside that budget on every deploy; a
+   future migration that needs longer than a minute must raise the flag or be
+   applied out of band.
 
 ## Known limitations (deliberate, not accidental)
 
 - **No email delivery by default.** `SMTP_HOST` is empty, so notifications are
   in-app only and the mailer logs instead of sending. Point it at any SMTP
   provider when you have one.
-- **Single VM, single region, no HA.** One machine failing means downtime.
-  Backups in `docs/DEPLOYMENT.md` are your recovery path, not replication.
+- **Single VM, single region, no HA.** One machine failing means downtime. On
+  path A the *data* survives that: Cloud SQL is a separate instance with PITR
+  backups plus the nightly off-box `pg_dump`, so replacing the VM is a
+  `terraform apply` and a redeploy. On path B the database is on the same machine
+  as the app, and `docs/DEPLOYMENT.md` backups are your only recovery path.
+  Neither path replicates.
 - **SLA breach is evaluated lazily on read** plus a manual/scheduled
   `POST /internal/sla-sweep` (guarded by `X-Internal-Token`). There is no
   background scheduler dependency in the image; cron the sweep.
