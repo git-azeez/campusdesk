@@ -18,6 +18,9 @@ export const qk = {
 
   announcements: (params: AnnouncementListParams) => ['announcements', 'list', params] as const,
   announcementsAll: () => ['announcements'] as const,
+  // Prefixed by announcementsAll(), so publish/delete mutations already
+  // invalidate the detail entry without naming it.
+  announcement: (id: string) => ['announcements', 'detail', id] as const,
 
   kb: (params: KbListParams) => ['kb', 'list', params] as const,
   kbAll: () => ['kb'] as const,

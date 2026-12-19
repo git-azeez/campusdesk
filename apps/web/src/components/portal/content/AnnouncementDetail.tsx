@@ -3,10 +3,6 @@
 /**
  * Announcement detail — a clean readable view for students, plus the desk
  * action bar (edit, publish/archive, delete with undo) for staff.
- *
- * CONTRACT §3 has no `GET /announcements/:id`, so the announcement is located
- * inside the (cached) list payload; the shell's query cache makes this cheap
- * when the user arrives from the board.
  */
 import * as React from 'react';
 import { useRouter } from 'next/navigation';
@@ -18,7 +14,7 @@ import { ErrorBlock, LoadingBlock } from '@/components/portal/State';
 import { formatDateTime, fullName, truncate } from '@/lib/format';
 import { isDeskRole } from '@/lib/portal/nav';
 import { useSession } from '@/lib/auth/session';
-import { useAnnouncements, useDeleteAnnouncement, usePublishAnnouncement } from '@/lib/api/hooks';
+import { useAnnouncement, useDeleteAnnouncement, usePublishAnnouncement } from '@/lib/api/hooks';
 import { AnnouncementComposer } from './AnnouncementComposer';
 import { rememberAnnouncementRead } from './StudentAnnouncements';
 import {
@@ -37,10 +33,11 @@ export function AnnouncementDetail({ id }: { id: string }) {
   const [confirming, setConfirming] = React.useState(false);
   const [liveMessage, setLiveMessage] = React.useState('');
 
-  // Generous page so deep-linked ids resolve; list caches make this near-free
-  // when arriving from the board.
-  const list = useAnnouncements({ page: 1, pageSize: 200 });
-  const announcement = list.data?.data.find((item) => item.id === id);
+  // Fetched by id rather than located in a capped list payload: a deep link has
+  // to resolve on its own, and reading it out of the first 200 rows silently
+  // breaks once an institution passes that cap.
+  const query = useAnnouncement(id);
+  const announcement = query.data;
 
   const publish = usePublishAnnouncement('publish');
   const archive = usePublishAnnouncement('archive');
@@ -51,7 +48,7 @@ export function AnnouncementDetail({ id }: { id: string }) {
     if (announcement && !desk) rememberAnnouncementRead(announcement.id);
   }, [announcement, desk]);
 
-  if (list.isLoading) {
+  if (query.isLoading) {
     return (
       <div className="space-y-4">
         <LoadingBlock rows={1} label="Loading announcement" />
@@ -60,12 +57,12 @@ export function AnnouncementDetail({ id }: { id: string }) {
     );
   }
 
-  if (list.isError) {
+  if (query.isError) {
     return (
       <div className="space-y-4">
         <PageHeader title={<span className="font-display">Announcement</span>} crumbs={[{ label: 'Announcements', href: '/app/announcements' }, { label: 'Could not load' }]} />
         <div className="cd-card">
-          <ErrorBlock error={list.error} onRetry={() => void list.refetch()} />
+          <ErrorBlock error={query.error} onRetry={() => void query.refetch()} />
         </div>
       </div>
     );

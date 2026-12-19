@@ -441,6 +441,13 @@ export function useAnnouncements(params: api.AnnouncementListParams = {}, option
   });
 }
 
+export function useAnnouncement(id: string, options: QueryOptions<Announcement> = {}) {
+  return useApiQuery<Announcement>(qk.announcement(id), () => api.getAnnouncement(id), {
+    enabled: Boolean(id),
+    ...options,
+  });
+}
+
 export function useCreateAnnouncement() {
   const queryClient = useQueryClient();
   return useMutation<Announcement, Error, api.AnnouncementInput>({

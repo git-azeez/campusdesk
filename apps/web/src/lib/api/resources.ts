@@ -175,6 +175,10 @@ export function listAnnouncements(params: AnnouncementListParams = {}): Promise<
   return apiList<Announcement>('/announcements', { query: params as QueryParams });
 }
 
+export function getAnnouncement(id: string): Promise<Announcement> {
+  return apiRequest<Announcement>(`/announcements/${id}`);
+}
+
 export interface AnnouncementInput {
   title: string;
   body: string;

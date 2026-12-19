@@ -206,6 +206,14 @@ req POST "/announcements" "$(jq -n '{title:"Autumn exam timetable published",bod
 check "ADMIN can publish an announcement" 201 "$STATUS" "$BODY"
 ANN_ID="$(jqget "$BODY" '.id')"
 req GET "/announcements" "" "$STUDENT_TOKEN"; check "student can list announcements" 200 "$STATUS" "$BODY"
+# GET /announcements/:id backs the detail page's deep links. A student asking for
+# a draft must get the same 404 as for another institution's id, so the route
+# cannot be walked to enumerate which announcements exist.
+req GET "/announcements/${ANN_ID}" "" "$STUDENT_TOKEN"; check "student can read a published announcement by id" 200 "$STATUS" "$BODY"
+req POST "/announcements" "$(jq -n '{title:"Draft not for students",body:"Internal draft copy."}')" "$ADMIN_TOKEN"
+DRAFT_ID="$(jqget "$BODY" '.id')"
+req GET "/announcements/${DRAFT_ID}" "" "$ADMIN_TOKEN"; check "ADMIN can read a draft announcement by id" 200 "$STATUS" "$BODY"
+req GET "/announcements/${DRAFT_ID}" "" "$STUDENT_TOKEN"; check "student is refused a draft announcement by id" 404 "$STATUS" "$BODY"
 req DELETE "/announcements/${ANN_ID}" "" "$ADMIN_TOKEN"
 [[ "$STATUS" == "200" || "$STATUS" == "204" ]] && { ok=$((ok+1)); printf '  %sPASS%s %-46s %s\n' "$GRN" "$NC" "announcement delete" "${DIM}HTTP ${STATUS}${NC}"; } || check "announcement delete" 200 "$STATUS" "$BODY"
 req POST "/announcements/${ANN_ID}/restore" "" "$ADMIN_TOKEN"

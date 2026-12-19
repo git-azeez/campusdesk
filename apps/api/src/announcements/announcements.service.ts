@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, PublishStatus, Role } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthUser, ROLE_LEVEL } from '../common/interfaces/auth-user.interface';
@@ -70,6 +70,42 @@ export class AnnouncementsService {
       }),
     ]);
     return { data: rows, meta: buildMeta(total, page, pageSize) };
+  }
+
+  /**
+   * Read one announcement by id. The tenant filter is part of the query rather
+   * than a check afterwards, so another institution's id and a student asking for
+   * a DRAFT both produce the same 404 — the endpoint cannot be used to discover
+   * which ids exist.
+   */
+  async findOne(actor: AuthUser, id: string) {
+    const isStudent = actor.role === Role.STUDENT;
+    const row = await this.prisma.announcement.findFirst({
+      where: {
+        id,
+        ...tenantWhere(actor),
+        deletedAt: null,
+        ...(isStudent
+          ? {
+              status: PublishStatus.PUBLISHED,
+              OR: [{ expiresAt: null }, { expiresAt: { gte: new Date() } }],
+            }
+          : {}),
+      },
+      include: {
+        department: true,
+        author: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            fullName: true,
+          },
+        },
+      },
+    });
+    if (!row) throw new NotFoundException('Announcement not found');
+    return row;
   }
 
   async create(actor: AuthUser, dto: CreateAnnouncementDto) {

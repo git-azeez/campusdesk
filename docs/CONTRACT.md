@@ -97,6 +97,8 @@ Shape: `{ id, name, slug, description, icon, defaultSlaHours, defaultDepartmentI
 
 ### Announcements — `/announcements`
 `GET /announcements?status=&audience=&departmentId=&search=&page=&pageSize=` (STUDENT sees PUBLISHED only)
+`GET /announcements/:id` → one announcement with `department` and `author`
+  - Same visibility rule as the list. The tenant filter is part of the query, so a DRAFT, an expired announcement and another institution's row all return the same 404 to a STUDENT — the endpoint cannot be used to enumerate which ids exist.
 `POST /announcements` `{ title, body, audience?, departmentId?, isPinned?, expiresAt?, status? }` (STAFF+)
 `PATCH /announcements/:id` · `DELETE /announcements/:id` (soft) · `POST /announcements/:id/restore`
 `POST /announcements/:id/publish` → sets `status=PUBLISHED`, `publishedAt=now`

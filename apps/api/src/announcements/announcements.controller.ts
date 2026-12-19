@@ -32,6 +32,11 @@ export class AnnouncementsController {
     return this.announcementsService.findAll(user, query);
   }
 
+  @Get(':id')
+  findOne(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.announcementsService.findOne(user, id);
+  }
+
   @Roles(Role.STAFF)
   @Post()
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateAnnouncementDto) {
