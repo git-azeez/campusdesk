@@ -1,0 +1,204 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* --------------------------------------------------------------------------
+   CampusDesk design tokens — mirror of tailwind.config.ts.
+   The --cd-tenant-* variables are the only ones rewritten at runtime, so an
+   institution can rebrand the portal without a rebuild.
+   -------------------------------------------------------------------------- */
+:root {
+  --cd-brand-50: #eef4fc;
+  --cd-brand-100: #d8e5f7;
+  --cd-brand-200: #b0c9ee;
+  --cd-brand-300: #7fa6e0;
+  --cd-brand-400: #4c7ecd;
+  --cd-brand-500: #2a5fb3;
+  --cd-brand-600: #0e4c92;
+  --cd-brand-700: #0b3c74;
+  --cd-brand-800: #0a2e58;
+  --cd-brand-900: #08223f;
+  --cd-brand-950: #05152a;
+
+  --cd-accent-500: #00b39a;
+  --cd-accent-600: #00917e;
+  --cd-accent-700: #00705f;
+
+  --cd-ink: #0b1220;
+  --cd-muted: #5a6b82;
+  --cd-line: #e3e9f2;
+  --cd-canvas: #f6f8fb;
+  --cd-surface: #ffffff;
+
+  --cd-warn: #f59e0b;
+  --cd-danger: #dc2626;
+  --cd-success: #00b39a;
+  --cd-info: #2563eb;
+
+  --cd-shadow-sm: 0 1px 2px rgba(11, 18, 32, 0.06);
+  --cd-shadow-md: 0 8px 24px -12px rgba(11, 18, 32, 0.18);
+  --cd-shadow-lg: 0 24px 60px -24px rgba(11, 18, 32, 0.28);
+
+  --cd-radius-card: 14px;
+  --cd-radius-control: 10px;
+
+  /* per-institution overrides, set by the portal shell */
+  --cd-tenant-primary: var(--cd-brand-600);
+  --cd-tenant-primary-soft: var(--cd-brand-50);
+}
+
+@layer base {
+  * {
+    @apply border-line;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    scroll-behavior: smooth;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+
+  body {
+    @apply bg-canvas text-ink antialiased;
+    font-feature-settings: 'cv11', 'ss01';
+    text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3, h4 {
+    @apply font-semibold tracking-tight text-ink;
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--cd-brand-500);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  ::selection {
+    background: var(--cd-brand-200);
+    color: var(--cd-brand-950);
+  }
+
+  /* --- custom scrollbars: thin, quiet, on-brand --------------------------- */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--cd-brand-200) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--cd-brand-200);
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--cd-brand-400);
+  }
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  .cd-scroll-dark {
+    scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+  }
+  .cd-scroll-dark::-webkit-scrollbar-thumb {
+    background-color: rgba(255, 255, 255, 0.22);
+  }
+}
+
+@layer components {
+  .cd-card {
+    @apply rounded-card border border-line bg-surface shadow-sm;
+  }
+
+  .cd-panel {
+    @apply rounded-card border border-line bg-surface p-5 shadow-sm sm:p-6;
+  }
+
+  .cd-link {
+    @apply font-medium text-brand-600 underline-offset-4 transition-colors hover:text-brand-700 hover:underline;
+  }
+
+  .cd-label {
+    @apply mb-1.5 block text-sm font-medium text-ink-soft;
+  }
+
+  .cd-hint {
+    @apply mt-1.5 text-xs text-muted;
+  }
+
+  .cd-kicker {
+    @apply inline-flex items-center gap-2 rounded-pill border border-brand-200 bg-brand-50 px-3 py-1 text-xs font-semibold uppercase tracking-[0.14em] text-brand-700;
+  }
+
+  .cd-container {
+    @apply mx-auto w-full max-w-[1200px] px-5 lg:px-8;
+  }
+
+  /* Marketing display heading: serif, tight, deep navy. */
+  .cd-display {
+    @apply font-display text-4xl font-semibold leading-[1.08] tracking-tight text-brand-950 sm:text-5xl lg:text-6xl;
+  }
+
+  .cd-lead {
+    @apply text-lg leading-relaxed text-muted sm:text-xl;
+  }
+
+  .cd-skeleton {
+    @apply relative overflow-hidden rounded-control bg-line/70;
+  }
+  .cd-skeleton::after {
+    @apply absolute inset-0 -translate-x-full animate-shimmer bg-gradient-to-r from-transparent via-white/60 to-transparent;
+    content: '';
+  }
+
+  .cd-divider {
+    @apply h-px w-full bg-line;
+  }
+
+  .cd-table-wrap {
+    @apply w-full overflow-x-auto rounded-card border border-line bg-surface;
+  }
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .cd-tenant-bg {
+    background-color: var(--cd-tenant-primary);
+  }
+  .cd-tenant-text {
+    color: var(--cd-tenant-primary);
+  }
+}
