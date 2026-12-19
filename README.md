@@ -7,9 +7,11 @@ admissions, library and IT. Staff triage, assign and resolve them against SLAs.
 Administrators publish announcements, maintain a self-service knowledge base and
 read reporting. One deployment serves many institutions, each isolated by tenant.
 
-Built to run on a **single GCP `e2-micro` VM at $0/month** (Always Free tier),
-self-hosted, with automatic HTTPS from Let's Encrypt. No paid services anywhere
-in the stack.
+Built to run on a **single GCP `e2-micro` VM in the Always Free tier** with
+automatic HTTPS from Let's Encrypt. Two deployment paths are supported and they
+differ in price: **path B is $0/month**, with Postgres in a container on the VM;
+**path A is roughly USD 30–40/month**, because it uses Cloud SQL, which has no
+free tier. Read [Cost](#cost) before you choose.
 
 ---
 
@@ -32,6 +34,11 @@ Internet → Caddy (:443, TLS) ─┬─ /api/*, /health → NestJS (:4000, 127.
 Only Caddy is reachable from the internet. Postgres, the API and Next bind to
 loopback inside the compose network.
 
+That is the local and path-B topology. On path A there is no `db` container at
+all: the API reaches Cloud SQL over the VPC's private IP with `sslmode=require`,
+and the connection string arrives from Secret Manager. Everything above Caddy is
+identical.
+
 ## Repository layout
 
 ```
@@ -40,14 +47,20 @@ campusdesk/
 │   ├── api/          NestJS REST API + Prisma schema, migrations, seed, tests
 │   └── web/          Next.js: public marketing site + authenticated portal
 ├── docs/
-│   ├── CONTRACT.md   the spec: endpoints, roles, tokens, state machine
-│   └── DEPLOYMENT.md GCP VM provisioning, DNS, TLS, backups, upgrades
+│   ├── CONTRACT.md      the spec: endpoints, roles, tokens, state machine
+│   ├── DEPLOYMENT.md    path B runbook: VM, DNS, TLS, backups, upgrades
+│   └── GCP-TERRAFORM.md path A runbook: cost, Terraform, Cloud Build
 ├── infra/
 │   ├── caddy/        Caddyfile (TLS, headers, routing, compression)
-│   └── gcp/          setup-vm.sh, bootstrap.sh, bootstrap-remote.sh, deploy.sh
+│   ├── gcp/          setup-vm.sh, bootstrap*.sh, deploy.sh, backup.sh
+│   └── terraform/    VPC, Cloud SQL, VM, Secret Manager, Cloud Build
 ├── scripts/smoke.sh  end-to-end HTTP smoke test against any environment
+├── cloudbuild.yaml          path A: push to main → test, build, deploy, smoke
+├── cloudbuild.preview.yaml  path A: pull request → tests only, deploys nothing
+├── cloudbuild.deploy.yaml   path A: manual redeploy of an immutable tag (rollback)
 ├── docker-compose.yml       db + api + web (+ proxy behind a profile)
-└── docker-compose.prod.yml  memory caps, restart policy, log rotation
+├── docker-compose.prod.yml  memory caps, restart policy, log rotation
+└── docker-compose.gcp.yml   path A: api + web + proxy, database in Cloud SQL
 ```
 
 ## Quick start (local)
@@ -63,7 +76,7 @@ docker compose up -d db                      # PostgreSQL on localhost:5432
 npm run setup                                # install api + web dependencies
 
 cd apps/api
-npx prisma migrate dev --name init           # create the schema
+npx prisma migrate dev                       # applies the committed init migration
 npm run prisma:seed                          # seed the demo institution
 cd ../..
 
@@ -75,16 +88,78 @@ npm run dev                                  # API :4000 + web :3000
 - API health: <http://localhost:4000/health>
 - Swagger: <http://localhost:4000/api/docs>
 
-Seeded demo institution **Northfield University** (slug `northfield`) with
-students, staff, admins, ~45 tickets, announcements and KB articles. Credentials
-are printed by the seed script.
+Seeded demo institution **Northfield University** (slug `northfield`) with 46
+tickets across every status, announcements and KB articles. The seed script
+prints every demo credential when it finishes.
+
+## Using the product
+
+Sign in at <http://localhost:3000/login>. The login form lists the demo accounts
+itself, so you never have to look them up. The institution code for all three is
+`northfield`.
+
+| Role    | Email                              | Password         |
+| ------- | ---------------------------------- | ---------------- |
+| Admin   | `alice.kamau@northfield.edu`       | `Northfield2026!` |
+| Staff   | `margaret.nyambura@northfield.edu` | `Northfield2026!` |
+| Student | `amara.okafor@student.northfield.edu` | `Northfield2026!` |
+
+A fourth account, the cross-institution `SUPER_ADMIN` (`owner@campusdesk.eu`),
+takes its password from `SUPER_ADMIN_PASSWORD` in `.env` rather than from the
+seed — it is the platform owner, not part of any institution.
+
+What each role can do:
+
+- **Student** — raise a ticket (title, description, category, priority, optional
+  attachments), comment on it, rate it once it is resolved, reopen it within
+  7 days, and read published announcements plus the knowledge base.
+- **Staff** — claim and assign tickets, move them through
+  OPEN → IN_PROGRESS → PENDING_STUDENT → RESOLVED → CLOSED, set priority and due
+  date, add internal notes a student never sees, draft and publish announcements,
+  and write KB articles.
+- **Admin** — everything staff can, plus users, categories, departments,
+  institution branding, and the reporting dashboard.
+
+The loop worth walking once, because it is exactly what the UAT suite drives:
+
+1. As the **student**, raise a ticket. You get a public reference such as
+   `CD-2026-00042`.
+2. As **staff**, open it, reply, then set Status to Resolved.
+3. Back as the **student**, rate it 1–5. Only the ticket's author can rate, and
+   only once it is resolved or closed.
+4. As **staff**, delete it. An **Undo** button appears; restoring it writes both
+   halves of the round trip to the ticket's audit trail.
+5. As **staff**, publish an announcement. It reaches the student's feed
+   immediately. Drafts never do.
+
+Every list has live search, filtering and sorting, and every destructive action
+is a soft delete with a `POST /:resource/:id/restore` behind it — that is what
+makes Undo possible without resurrecting the wrong row.
 
 ## Full stack in Docker (production-shaped)
 
 ```bash
 docker compose build
 docker compose --profile proxy up -d
+```
+
+Caddy serves only the hostnames it is configured for — there is no default site —
+so how you reach it depends on `DOMAIN`:
+
+```bash
+# Purely local. Caddy issues its own locally-trusted certificate for localhost.
+DOMAIN=localhost docker compose --profile proxy up -d
 curl -k https://localhost/health
+
+# Real domain. Needs campusdesk.eu resolving to this machine so Caddy can obtain
+# a Let's Encrypt certificate; --resolve forces the name onto loopback to test.
+curl -k --resolve campusdesk.eu:443:127.0.0.1 https://campusdesk.eu/health
+```
+
+`docker-compose.prod.yml` adds the memory caps that make this fit in 1 GB of RAM:
+
+```bash
+npm run docker:prod     # compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
 ## Deploying to GCP
@@ -134,7 +209,11 @@ backups, patching and recovery yourself.
 
 ## Tests
 
-Four tiers, all runnable from the repo root:
+Four tiers — smoke, unit, functional, UAT — all runnable from the repo root. The
+functional tier is split across two suites because the API and the web app have
+different runtimes. `test:unit` and `test:web` overlap by design: the web suite
+is a single vitest project, so `test:web` re-runs the same 219 tests with a
+different reporter:
 
 | Tier                | Command                | What it proves                                              |
 | ------------------- | ---------------------- | ----------------------------------------------------------- |
@@ -145,9 +224,22 @@ Four tiers, all runnable from the repo root:
 | UAT                 | `npm run test:uat`     | Playwright drives the whole product loop in a browser        |
 
 ```bash
-npm test          # unit + api + web
-npm run test:uat  # needs: cd apps/web && npx playwright install chromium
+npm test          # unit (api + web) + functional api + functional web
+npm run lint      # eslint across both apps
+npm run build     # production build of both apps
+
+# Smoke needs a running deployment. It appends /api/v1 to BASE_URL itself, so
+# pass the origin only.
+BASE_URL=http://localhost:4000 WEB_URL=http://localhost:3000 npm run test:smoke
+
+# UAT: install the browser once, then run
+cd apps/web && npx playwright install chromium && npm run test:uat
 ```
+
+Last full run: **smoke 51/51, API unit 36, API e2e 37, web 219** with
+`tsc --noEmit` clean, **UAT 8/8**. A regression shows up as one of those numbers
+no longer matching. The UAT counts were produced against a production build
+(`npm run build` then `next start`), not the dev server.
 
 ## Security posture
 
@@ -161,7 +253,15 @@ npm run test:uat  # needs: cd apps/web && npx playwright install chromium
   resource existence is not leaked.
 - `ValidationPipe` with `whitelist` + `forbidNonWhitelisted` — a client cannot
   smuggle `role` or `institutionId` into a create/update body.
-- Rate limiting globally, tightened on `/auth/*` and `/public/contact`.
+- Rate limiting globally at 120 req/min per IP per route. `signup`, `login` and
+  `change-password` are tightened to 10/min as a credential-stuffing defence and
+  `/public/contact` to 3 per 10 min. `/auth/refresh` and `/auth/me` deliberately
+  stay at the global limit: the browser calls them automatically on every page
+  load and after every 401, so throttling them signs users out for simply having
+  the app open.
+- A throttle is never mistaken for an expired session. The auth proxy clears the
+  refresh cookie only on the API's own 401/403; a 429, an upstream 5xx or an
+  unreachable API all pass through with the cookie intact and the client retries.
 - Helmet, HSTS with preload, `X-Content-Type-Options`, `X-Frame-Options`,
   `Referrer-Policy`, `Permissions-Policy`, COOP.
 - Uploads: 10 MB cap, MIME allowlist, randomised filenames, streamed back only
@@ -224,4 +324,18 @@ Two caveats worth knowing before you commit:
   provider-level quota or permission surprises are possible on the first apply.
 - **`cloudbuild.yaml` has not been executed end to end.** The stage graph, image
   names and substitutions are consistent with the Terraform outputs, but no
-  build has run in Cloud Build yet.
+  build has run in Cloud Build yet. The GitHub App that triggers it is not
+  installed either.
+- **Terraform state is local until you uncomment the GCS backend.** The
+  `backend "gcs"` block in `infra/terraform/versions.tf` is commented out because
+  the bucket has to exist first. State holds every resource id and the Cloud SQL
+  instance name, so bootstrap the bucket (`docs/GCP-TERRAFORM.md` §2) and
+  uncomment it before the first real apply.
+- **The edge has been validated, not exercised.** `caddy validate` passes with no
+  warnings and host matching was confirmed in a container, but no Let's Encrypt
+  certificate has been issued for campusdesk.eu and the full
+  `--profile proxy` stack has not served real traffic. It binds 80/443, so it was
+  verified by configuration rather than by running it.
+- **Docker images build, and nothing else has been asserted about them.** Both
+  images were built and the API image inspected (no `.env`, correct `/app`), but
+  neither has been run as a container against a database.
