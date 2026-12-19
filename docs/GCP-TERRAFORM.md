@@ -1,0 +1,298 @@
+# CampusDesk on GCP — Terraform and Cloud Build
+
+This is the managed-database path: an `e2-micro` VM running the containers, with
+**Cloud SQL for Postgres** as the database and **Cloud Build** deploying on every
+push to `main`.
+
+For the zero-cost path (self-hosted Postgres in a container, images built on the
+VM, no Cloud Build) see [`DEPLOYMENT.md`](./DEPLOYMENT.md) and `infra/gcp/`. Both
+paths serve the same images and the same `Caddyfile`; only the database and the
+delivery mechanism differ.
+
+---
+
+## 1. What this costs
+
+Read this before you apply. The rest of the stack is free-tier eligible; **Cloud
+SQL is not, and it is the whole bill.**
+
+| Item | Spec | Approx. USD / month |
+|---|---|---|
+| Cloud SQL instance | `db-g1-small`, shared core, 1.7 GB | **~25.50** |
+| Cloud SQL storage | 10 GB PD-SSD @ ~0.17/GB | ~1.70 |
+| Cloud SQL backups | first ~10 GB free, then 0.08/GB | ~0–1 |
+| Compute Engine VM | `e2-micro`, us-west1, non-preemptible | **0.00** (Always Free) |
+| Boot disk | 30 GB `pd-standard` | **0.00** (Always Free allowance) |
+| Static external IP | attached to a running instance | 0.00 |
+| Artifact Registry | first 0.5 GB free, then ~0.10/GB | ~0–2 |
+| Cloud Build | 200 free build-minutes/day, then 0.003/s | ~0–3 |
+| Network egress | Premium Tier, ~0.12/GB to internet | scales with traffic |
+| Secret Manager | 6 secrets, free tier covers it | 0.00 |
+| Cloud Logging / Monitoring | within free allotments | 0.00 |
+
+**Realistic total: roughly USD 30–40/month at low traffic**, and it rises with
+egress, not with tenants.
+
+Two ways to reduce it:
+
+- `cloudsql_tier = "db-custom-1-3840"` is *more* (~USD 50), not less — don't
+  reach for it expecting savings.
+- Going back to the self-hosted path in `infra/gcp/` returns the bill to
+  **~USD 0**, at the cost of owning backups, failover and patching yourself.
+
+`REGIONAL` availability adds a standby and **doubles** the Cloud SQL line. It is
+off by default for that reason.
+
+### Why the region is pinned to `us-west1`
+
+`variables.tf` has a validation rule rejecting any region outside
+`us-west1` / `us-central1` / `us-east1`. The Always Free `e2-micro` allowance
+only exists in those three. Choosing `europe-west1` looks like a one-line change
+and quietly turns the free VM into a paid one.
+
+Because the data then lives in a US region, the published GDPR position is a
+Chapter V transfer under SCCs 2021/914 Module Two — see the privacy and DPA pages
+on the marketing site. Do not change the region without also changing that copy.
+
+---
+
+## 2. Bootstrap the state backend
+
+Terraform state contains resource ids and the Cloud SQL connection name. Keep it
+off your laptop. This is the one step that cannot be automated by Terraform
+itself, because the bucket has to exist before Terraform can use it as a backend.
+
+```bash
+export PROJECT_ID=your-project-id
+export TF_REGION=us-west1
+
+gcloud projects create "$PROJECT_ID" --name="CampusDesk" || true
+gcloud billing projects link "$PROJECT_ID" \
+  --billing-account=XXXXXX-XXXXXX-XXXXXX   # required: Cloud SQL is billed
+
+gcloud storage buckets create "gs://${PROJECT_ID}-tfstate" \
+  --location="$TF_REGION" --default-storage-class=STANDARD \
+  --uniform-bucket-level-access --public-access-prevention --project="$PROJECT_ID"
+
+# A bucket holding infrastructure state must be versioned, or a bad apply that
+# overwrites the state is unrecoverable.
+gcloud storage buckets update "gs://${PROJECT_ID}-tfstate" --versioning --project="$PROJECT_ID"
+```
+
+Then uncomment the `backend "gcs"` block in
+[`versions.tf`](../infra/terraform/versions.tf) and run:
+
+```bash
+cd infra/terraform
+terraform init -migrate-state
+```
+
+---
+
+## 3. Apply
+
+```bash
+cd infra/terraform
+cp terraform.tfvars.example terraform.tfvars   # gitignored
+$EDITOR terraform.tfvars                        # set project_id, domain, deployer_members
+
+terraform init
+terraform plan  -out=tf.plan     # READ THIS before applying
+terraform apply tf.plan
+```
+
+`terraform plan` on a fresh project creates roughly 45 resources and takes 5–10
+minutes; the Cloud SQL instance alone is 5–8 minutes of that.
+
+`deletion_protection` defaults to **true**, so `terraform destroy` will refuse to
+delete the database until you explicitly flip it. That is deliberate.
+
+### Install the Cloud Build GitHub App first
+
+The three triggers need the Cloud Build GitHub App installed on
+`git-azeez/campusdesk`. Terraform cannot do this for you:
+
+1. Go to <https://github.com/apps/google-cloud-build> and install it.
+2. Grant it **only** the `campusdesk` repository, not your whole account.
+3. Re-run `terraform apply`.
+
+If you skip this, the trigger resources fail with a permissions error and nothing
+else is affected.
+
+---
+
+## 4. DNS and TLS
+
+Point the domain at the static IP Terraform allocated:
+
+```bash
+terraform output vm_public_ip
+```
+
+Create an `A` record for `campusdesk.eu` **and** `www.campusdesk.eu` at that
+address. Caddy obtains Let's Encrypt certificates automatically on first boot,
+but the ACME HTTP-01 challenge fails until the A record resolves, so:
+
+```bash
+dig +short campusdesk.eu A      # must return the IP above
+terraform output health_url     # then: curl this
+```
+
+Certificate issuance takes under a minute once DNS resolves. If the site serves
+HTTP only after 10 minutes, check `docker logs campusdesk-proxy` on the VM.
+
+---
+
+## 5. The pipeline
+
+Three triggers, three configs:
+
+| Trigger | Event | Config | What it does |
+|---|---|---|---|
+| `campusdesk-prod-deploy-main` | push to `main` | `cloudbuild.yaml` | test → build → push → deploy → smoke |
+| `campusdesk-prod-preview-pr` | pull request | `cloudbuild.preview.yaml` | lint, typecheck, unit + e2e. **Pushes and deploys nothing.** |
+| `campusdesk-prod-deploy-tag` | manual | `cloudbuild.deploy.yaml` | deploy an existing tag — the rollback path |
+
+Substitutions (`_REGION`, `_ZONE`, `_VM`, `_DOMAIN`) are set by Terraform on each
+trigger, so they cannot drift between the infrastructure and the pipeline.
+
+### Production pipeline stages
+
+```
+install ─┬─ typecheck-web ─┐
+         ├─ lint            │
+         ├─ unit-api        ├──► build-api ──► push-api ─┐
+         ├─ unit-web        │    build-web ──► push-web ─┤
+         └─ e2e-api ────────┘                             ├─► ship-files ─► deploy ─► smoke
+db-up (throwaway Postgres 16) ─┘
+```
+
+Two properties worth knowing:
+
+- **The e2e suite runs against a real Postgres 16** started as a throwaway
+  container on the build network, with migrations applied first. It is not
+  mocked. This is the suite that caught the tenant-provisioning bug where a
+  newly signed-up institution had no categories and therefore could not raise a
+  single ticket.
+- **The build fails if the deployed site fails.** The last step runs
+  `scripts/smoke.sh` (47 live HTTP assertions) against `https://campusdesk.eu`.
+  A deploy that breaks the product is reported as a red build, not a green one.
+
+### Rolling back
+
+```bash
+# List what is deployable
+gcloud artifacts docker tags list us-west1-docker.pkg.dev/$PROJECT_ID/campusdesk/api
+
+# Deploy a specific commit's images, no rebuild
+gcloud builds submit --config=cloudbuild.deploy.yaml \
+  --substitutions=_DEPLOY_TAG=<sha>,_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu,_REGION=us-west1 \
+  --project=$PROJECT_ID .
+```
+
+Tags are **immutable** in Artifact Registry, so a tag always refers to exactly
+the bytes that were tested when it was pushed. `cloudbuild.deploy.yaml` refuses
+to run if the tag does not exist, rather than falling back to `latest` and
+silently rolling forward instead of back.
+
+**Database migrations are not rolled back by this.** Prisma migrations are
+forward-only, so a code rollback assumes the schema stays compatible. If you
+applied a destructive migration, restore from backup (§6) instead.
+
+---
+
+## 6. Backups and restore
+
+There are three independent layers:
+
+1. **Cloud SQL automated backups** — nightly at 03:00 UTC, 30 retained, with
+   point-in-time recovery from the transaction log (7 days).
+2. **Off-box `pg_dump`** — `/opt/campusdesk/backup.sh` at 03:15 UTC, uploaded to
+   the backup bucket. This survives the *deletion of the Cloud SQL instance*,
+   which layer 1 does not.
+3. **VM disk snapshots** — daily at 04:00 UTC, 7 retained. Covers uploads and
+   Caddy's TLS material, which Cloud SQL knows nothing about.
+
+The dump is verified with `pg_restore --list` before upload and rejected if it
+holds fewer than 10 tables, so a truncated archive can never be mistaken for a
+backup.
+
+### Restore a point in time
+
+```bash
+gcloud sql instances restore-backup campusdesk-prod-pg \
+  --backup-instance=campusdesk-prod-pg \
+  --point-in-time='2026-12-19T14:30:00Z' \
+  --project=$PROJECT_ID
+```
+
+### Restore from the off-box dump
+
+```bash
+gsutil ls gs://$PROJECT_ID-prod-backups/db/ | tail -5
+gsutil cp gs://$PROJECT_ID-prod-backups/db/campusdesk-<stamp>.dump /tmp/
+pg_restore --list /tmp/campusdesk-*.dump          # verify first
+pg_restore --clean --if-exists --no-owner \
+  --dbname="$DATABASE_URL" /tmp/campusdesk-*.dump
+```
+
+### Run the quarterly drill
+
+The published SLO promises a quarterly restore drill. The record of having done
+it *is* the evidence behind that claim, so keep the output:
+
+```bash
+gcloud sql instances clone campusdesk-prod-pg campusdesk-drill \
+  --project=$PROJECT_ID --tier=db-g1-small
+# ... point a scratch API at the clone, compare row counts, then:
+gcloud sql instances delete campusdesk-drill --project=$PROJECT_ID --quiet
+```
+
+A clone is billed while it exists — delete it the same day.
+
+---
+
+## 7. Security posture
+
+What the Terraform actually enforces, not what is intended:
+
+| Control | Implementation |
+|---|---|
+| No public database | Cloud SQL has **no public IP**; `ipv4_enabled = false`, reachable only from the peered VPC |
+| Encrypted in transit | `ssl_mode = "ENCRYPTED_ONLY"` on the instance |
+| No public SSH | Firewall allows `:22` only from `35.235.240.0/20` (IAP) and only for identities holding `roles/iap.securedTunnelUser` |
+| Key-based, auditable SSH | OS Login (`enable-oslogin = TRUE`); no project-wide SSH keys |
+| sshd hardened | `PasswordAuthentication no`, `PermitRootLogin no`, `MaxAuthTries 3`, no forwarding |
+| App ports unreachable | Priority-900 **DENY** on 3000/4000/5432 from `0.0.0.0/0`, so only Caddy is public |
+| Least privilege | Two service accounts; the VM holds 6 roles and **no primitive role**. The backup writer role is `objectCreator` — it cannot list, read or delete |
+| Secrets | Generated by Terraform into Secret Manager; never in the repo, never in `terraform output`. The VM renders `.env` at boot with `umask 077` |
+| Tamper-evident boot | Shielded VM: secure boot + vTPM + integrity monitoring |
+| Supply chain | Images built by Cloud Build from a reviewed commit, pushed with immutable tags, scanned on push |
+| Backup integrity | `pg_restore --list` verification + a 10-table floor before upload |
+| Cost attribution | Labels on every billable resource |
+| Flow logs | Subnet flow logs on at 50% sampling |
+
+Deliberately **not** done, so the gap is visible rather than assumed:
+
+- No Cloud Armor / WAF — it is billed per policy and per request, and the app's
+  own input validation, `forbidNonWhitelisted`, rate limiting and honeypot cover
+  the realistic threat at this scale.
+- No Cloud CDN — same reason. Caddy sets immutable cache headers for
+  `/_next/static/*`, so browsers do most of the work.
+- No private Google access to Cloud SQL via an Auth Proxy sidecar — the VM
+  connects to the private IP directly. Adding a proxy container would cost RAM
+  this 1 GB box does not have.
+
+---
+
+## 8. Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `terraform apply` fails on the triggers | Cloud Build GitHub App not installed | §3, then re-apply |
+| Cloud SQL creation hangs ~10 min | Private services access allocation | Normal on first apply in a project |
+| VM boots but no containers | `.env` not rendered | `sudo /opt/campusdesk/render-env.sh` on the VM |
+| API unhealthy, `ECONNREFUSED` on 5432 | VM not in the VPC, or SQL instance still provisioning | Check `terraform output cloudsql_private_ip` and `nc -vz <ip> 5432` from the VM |
+| Build green but site down | Smoke step ran before Caddy had a certificate | The smoke step waits up to 120s; if it still fails, check `docker logs campusdesk-proxy` |
+| `deploy.sh` fails on `prisma migrate deploy` | A migration is not forward-compatible | Fix forward, or restore (§6). Never run `migrate reset` against production |
+| Registry storage bill creeps up | Untagged images | The `delete-untagged` cleanup policy handles it; tagged images are kept forever by design |

@@ -1,0 +1,119 @@
+provider "google" {
+  project = var.project_id
+  region  = var.region
+  zone    = var.zone
+}
+
+provider "google-beta" {
+  project = var.project_id
+  region  = var.region
+  zone    = var.zone
+}
+
+locals {
+  name = "campusdesk-${var.environment}"
+
+  # Roles each service account actually needs — deliberately no primitive roles.
+  # A compromised VM should not be able to read another tenant's secrets or
+  # reconfigure the database.
+  vm_roles = [
+    "roles/cloudsql.client",              # reach Cloud SQL over the private service connection
+    "roles/secretmanager.secretAccessor", # read app secrets at boot
+    "roles/logging.logWriter",
+    "roles/monitoring.metricWriter",
+    "roles/artifactregistry.reader", # pull the images Cloud Build pushed
+    "roles/storage.objectCreator",   # write nightly backups, nothing else
+  ]
+
+  build_roles = [
+    "roles/cloudbuild.builds.builder",
+    "roles/artifactregistry.writer",
+    "roles/compute.instanceAdmin.v1", # ssh to the VM to restart containers
+    "roles/compute.osAdminLogin",     # OS Login identity lands as root, so deploy.sh can drive docker
+    "roles/iap.securedTunnelUser",    # SSH reaches the VM through IAP; there is no public :22
+    "roles/iam.serviceAccountUser",
+    "roles/secretmanager.secretAccessor",
+  ]
+}
+
+# --- APIs ---------------------------------------------------------------------
+# Declared as resources so a fresh project works end to end instead of failing
+# halfway with "API not enabled".
+resource "google_project_service" "required" {
+  for_each = toset([
+    "compute.googleapis.com",
+    "sqladmin.googleapis.com",
+    "sql-component.googleapis.com",
+    "servicenetworking.googleapis.com",
+    "secretmanager.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "cloudbuild.googleapis.com",
+    "cloudscheduler.googleapis.com",
+    "logging.googleapis.com",
+    "monitoring.googleapis.com",
+    "oslogin.googleapis.com",
+    "iap.googleapis.com",
+  ])
+
+  project            = var.project_id
+  service            = each.value
+  disable_on_destroy = false
+}
+
+# --- service accounts ---------------------------------------------------------
+resource "google_service_account" "vm" {
+  account_id   = "${local.name}-vm"
+  display_name = "CampusDesk VM runtime"
+  project      = var.project_id
+  depends_on   = [google_project_service.required]
+}
+
+resource "google_service_account" "build" {
+  account_id   = "${local.name}-build"
+  display_name = "CampusDesk Cloud Build"
+  project      = var.project_id
+  depends_on   = [google_project_service.required]
+}
+
+resource "google_project_iam_member" "vm" {
+  for_each = toset(local.vm_roles)
+
+  project = var.project_id
+  role    = each.value
+  member  = "serviceAccount:${google_service_account.vm.email}"
+}
+
+resource "google_project_iam_member" "build" {
+  for_each = toset(local.build_roles)
+
+  project = var.project_id
+  role    = each.value
+  member  = "serviceAccount:${google_service_account.build.email}"
+}
+
+# Humans who are allowed to trigger and read deployments.
+resource "google_project_iam_member" "deployer" {
+  for_each = toset(var.deployer_members)
+
+  project = var.project_id
+  role    = "roles/cloudbuild.builds.editor"
+  member  = each.value
+}
+
+# OS Login instead of project-wide SSH keys: access is granted per-identity,
+# shows up in Cloud Audit Logs, and can be revoked without touching the VM.
+resource "google_project_iam_member" "oslogin" {
+  for_each = toset(var.deployer_members)
+
+  project = var.project_id
+  role    = "roles/compute.osLogin"
+  member  = each.value
+}
+
+resource "google_project_iam_member" "iap_ssh" {
+  for_each = toset(var.deployer_members)
+
+  project = var.project_id
+  role    = "roles/iap.securedTunnelUser"
+  member  = each.value
+}

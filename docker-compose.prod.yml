@@ -1,0 +1,52 @@
+# Production overrides for a single GCP e2-micro VM (1 vCPU / 1 GB RAM).
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile proxy up -d --build
+#
+# Differences from the base file:
+#   - only Caddy is reachable from the internet; db/api/web bind to nothing
+#   - hard memory caps so the kernel OOM-kills a runaway worker, not sshd
+#   - no bind-mounted source, restart always, logs capped
+
+name: campusdesk
+
+services:
+  db:
+    ports: !override []
+    restart: always
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+
+  api:
+    ports: !override []
+    restart: always
+    mem_limit: 320m
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: "--max-old-space-size=256"
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  web:
+    ports: !override []
+    restart: always
+    mem_limit: 280m
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: "--max-old-space-size=224"
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  proxy:
+    profiles: []
+    restart: always
+    mem_limit: 96m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

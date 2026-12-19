@@ -1,0 +1,137 @@
+# ============================================================================
+# CampusDesk — GCP production topology (Cloud SQL for Postgres).
+#
+# Used by the Terraform + Cloud Build path. Differs from docker-compose.yml in
+# three deliberate ways:
+#
+#   1. There is no `db` service. Postgres is Cloud SQL, reached over its private
+#      IP inside the VPC. Nothing here listens on 5432.
+#   2. Images are pulled from Artifact Registry, not built. Building a Next.js
+#      bundle on a 1 GB e2-micro OOM-killed the build regularly; Cloud Build has
+#      real memory and caches layers.
+#   3. Only Caddy publishes ports. api and web bind to loopback, and the VPC
+#      firewall denies 3000/4000/5432 from outside even if that changes.
+#
+# Run with:  docker compose --env-file .env -f docker-compose.gcp.yml --profile proxy up -d
+# ============================================================================
+name: campusdesk
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  read_only: true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  api:
+    image: ${IMAGE_REGISTRY}/api:${IMAGE_TAG:-latest}
+    container_name: campusdesk-api
+    restart: always
+    <<: *hardening
+    tmpfs:
+      - /tmp:size=64m
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?render-env.sh must populate DATABASE_URL}
+      PORT: 4000
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?missing}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?missing}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_REFRESH_TTL_DAYS: ${JWT_REFRESH_TTL_DAYS:-30}
+      CORS_ORIGIN: ${CORS_ORIGIN:?missing}
+      APP_URL: ${APP_URL:?missing}
+      UPLOAD_DIR: /var/lib/campusdesk/uploads
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}
+      RATE_LIMIT_TTL: ${RATE_LIMIT_TTL:-60}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-120}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?missing}
+      SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-}
+      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-}
+      SEED_DEMO: "false"
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_FROM: ${MAIL_FROM:-CampusDesk <no-reply@campusdesk.eu>}
+      # 1 GB box shared with web and Caddy: keep the V8 heap well under the cap.
+      NODE_OPTIONS: --max-old-space-size=320
+      TRUST_PROXY: "1"
+    volumes:
+      - uploads:/var/lib/campusdesk/uploads
+    ports:
+      - "127.0.0.1:4000:4000"
+    mem_limit: 320m
+    mem_reservation: 192m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  web:
+    image: ${IMAGE_REGISTRY}/web:${IMAGE_TAG:-latest}
+    container_name: campusdesk-web
+    restart: always
+    <<: *hardening
+    tmpfs:
+      - /tmp:size=64m
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?missing}
+      # Server-side calls stay inside the compose network and never traverse
+      # Caddy, so they cannot leak the public TLS terminator into an SSRF path.
+      API_INTERNAL_URL: http://api:4000/api/v1
+      NODE_OPTIONS: --max-old-space-size=256
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    mem_limit: 280m
+    mem_reservation: 160m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  proxy:
+    image: caddy:2-alpine
+    container_name: campusdesk-proxy
+    restart: always
+    profiles: ["proxy"]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      - api
+      - web
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    environment:
+      DOMAIN: ${DOMAIN:-campusdesk.eu}
+    mem_limit: 96m
+
+volumes:
+  uploads:
+  caddy-data:
+  caddy-config:

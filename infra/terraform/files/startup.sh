@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# ============================================================================
+# CampusDesk VM startup script — rendered by Terraform (see vm.tf).
+#
+# Runs on EVERY boot, so every step is idempotent and guarded by a sentinel.
+#
+# NOTE: this file is a Terraform `templatefile`. Shell expansions are written
+# as $${VAR} so Terraform leaves them alone; plain $${var}-style references are
+# Terraform at plan time.
+# ============================================================================
+set -euo pipefail
+exec > >(tee -a /var/log/campusdesk-startup.log) 2>&1
+echo "=== campusdesk startup $(date -u +%FT%TZ) ==="
+
+PROJECT="${project}"
+REGION="${region}"
+DOMAIN="${domain}"
+ENVIRONMENT="${environment}"
+REGISTRY="${registry}"
+SECRET_PREFIX="${secret_prefix}"
+BACKUP_BUCKET="${backup_bucket}"
+SQL_INSTANCE="${instance_name}"
+SUPER_ADMIN_EMAIL="${super_admin_email}"
+
+APP_DIR=/opt/campusdesk
+SENTINEL="$APP_DIR/.provisioned"
+
+mkdir -p "$APP_DIR"
+
+# --- 1. swap ------------------------------------------------------------------
+# e2-micro has 1 GB of RAM. The Next.js standalone server plus the API plus
+# Postgres client pools will OOM without swap; 2 GB is the practical minimum.
+if [[ ! -f /swapfile ]]; then
+  echo "creating 2 GB swapfile"
+  fallocate -l 2G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  # Prefer real memory; only swap under genuine pressure.
+  sysctl -w vm.swappiness=10
+  sysctl -w vm.overcommit_memory=1
+  grep -q '^vm.swappiness' /etc/sysctl.d/99-campusdesk.conf 2>/dev/null || {
+    printf 'vm.swappiness=10\nvm.overcommit_memory=1\n' > /etc/sysctl.d/99-campusdesk.conf
+  }
+fi
+
+# --- 2. docker ----------------------------------------------------------------
+if ! command -v docker >/dev/null 2>&1; then
+  echo "installing docker"
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -yqq \
+    ca-certificates curl gnupg jq rsync netcat-openbsd postgresql-client
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+    | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+  chmod a+r /etc/apt/keyrings/docker.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -yqq \
+    docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+fi
+systemctl enable --now docker
+
+# --- 3. sshd hardening --------------------------------------------------------
+# Password auth off: OS Login supplies identity, keys are never on disk here.
+if [[ ! -f /etc/ssh/sshd_config.d/99-campusdesk.conf ]]; then
+  cat > /etc/ssh/sshd_config.d/99-campusdesk.conf <<'SSHEOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+MaxAuthTries 3
+LoginGraceTime 20
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+ClientAliveInterval 300
+ClientAliveCountMax 2
+SSHEOF
+  sshd -t && systemctl reload ssh
+fi
+
+# --- 4. automatic security updates -------------------------------------------
+if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -yqq unattended-upgrades apt-listchanges
+  dpkg-reconfigure -f noninteractive unattended-upgrades
+fi
+
+# --- 5. application layout ----------------------------------------------------
+mkdir -p "$APP_DIR/uploads" /var/backups/campusdesk
+chmod 750 "$APP_DIR"
+
+# --- 6. registry auth ---------------------------------------------------------
+# The VM's service account pulls images. `gcloud auth configure-docker` writes a
+# credential helper into root's docker config; do it once.
+if [[ ! -f "$SENTINEL" ]]; then
+  gcloud auth configure-docker "$${REGISTRY%%/*}" --quiet
+fi
+
+# --- 7. render .env from Secret Manager ---------------------------------------
+cat > "$APP_DIR/render-env.sh" <<ENVEOF
+#!/usr/bin/env bash
+# Rebuilds $APP_DIR/.env from Secret Manager. Contains secrets, so 0600 and
+# owned by root; the compose file reads it as root.
+set -euo pipefail
+PROJECT="$PROJECT"
+PREFIX="$SECRET_PREFIX"
+OUT="$APP_DIR/.env"
+umask 077
+
+secret() { gcloud secrets versions access latest --secret="\$1" --project="\$PROJECT" --quiet; }
+
+cat > "\$OUT" <<EOF
+NODE_ENV=production
+DOMAIN=$DOMAIN
+APP_URL=https://$DOMAIN
+
+DATABASE_URL=\$(secret "\$PREFIX-database-url")
+JWT_ACCESS_SECRET=\$(secret "\$PREFIX-jwt-access-secret")
+JWT_REFRESH_SECRET=\$(secret "\$PREFIX-jwt-refresh-secret")
+JWT_ACCESS_TTL=15m
+JWT_REFRESH_TTL_DAYS=30
+
+INTERNAL_TOKEN=\$(secret "\$PREFIX-internal-token")
+SUPER_ADMIN_EMAIL=$SUPER_ADMIN_EMAIL
+SUPER_ADMIN_PASSWORD=\$(secret "\$PREFIX-super-admin-password")
+
+PORT=4000
+CORS_ORIGIN=https://$DOMAIN
+UPLOAD_DIR=/var/lib/campusdesk/uploads
+MAX_UPLOAD_MB=10
+RATE_LIMIT_TTL=60
+RATE_LIMIT_MAX=120
+SEED_DEMO=false
+NEXT_PUBLIC_API_URL=https://$DOMAIN/api/v1
+API_INTERNAL_URL=http://api:4000/api/v1
+BACKUP_BUCKET=$BACKUP_BUCKET
+SQL_INSTANCE=$SQL_INSTANCE
+IMAGE_REGISTRY=$REGISTRY
+EOF
+
+chmod 600 "\$OUT"
+echo "rendered \$OUT"
+ENVEOF
+chmod 700 "$APP_DIR/render-env.sh"
+"$APP_DIR/render-env.sh"
+
+# --- 8. backups ---------------------------------------------------------------
+# Cloud SQL takes its own automated backups with PITR. This adds an off-box
+# pg_dump so a catastrophic instance deletion still leaves a portable archive.
+cat > /etc/cron.d/campusdesk-backup <<CRONEOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+15 3 * * * root $APP_DIR/backup.sh >> /var/backups/campusdesk/backup.log 2>&1
+CRONEOF
+chmod 644 /etc/cron.d/campusdesk-backup
+
+# Weekly image/volume prune: a 30 GB disk fills with dangling build layers fast.
+cat > /etc/cron.d/campusdesk-prune <<CRONEOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+30 4 * * 0 root docker system prune -af --volumes --filter "until=168h" >/dev/null 2>&1
+CRONEOF
+chmod 644 /etc/cron.d/campusdesk-prune
+
+touch "$SENTINEL"
+
+# --- 9. first deploy ----------------------------------------------------------
+# If Cloud Build has already pushed images, come up now rather than waiting for
+# the next pipeline run. Absent images this is a no-op: the pipeline deploys.
+if [[ -x "$APP_DIR/deploy.sh" ]]; then
+  "$APP_DIR/deploy.sh" || echo "first deploy deferred to Cloud Build"
+fi
+
+echo "=== campusdesk startup complete $(date -u +%FT%TZ) ==="

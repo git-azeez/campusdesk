@@ -1,0 +1,33 @@
+{
+  "name": "campusdesk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CampusDesk — multi-tenant student services desk for educational institutions (campusdesk.eu)",
+  "license": "UNLICENSED",
+  "scripts": {
+    "setup": "npm --prefix apps/api install && npm --prefix apps/web install && npm install",
+    "db:up": "docker compose up -d db",
+    "db:down": "docker compose down",
+    "prisma:generate": "npm --prefix apps/api run prisma:generate",
+    "prisma:migrate": "npm --prefix apps/api run prisma:migrate",
+    "prisma:seed": "npm --prefix apps/api run prisma:seed",
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm --prefix apps/api run start:dev\" \"npm --prefix apps/web run dev\"",
+    "build": "npm --prefix apps/api run build && npm --prefix apps/web run build",
+    "lint": "npm --prefix apps/api run lint && npm --prefix apps/web run lint",
+    "test": "npm run test:unit && npm run test:api && npm run test:web",
+    "test:unit": "npm --prefix apps/api run test && npm --prefix apps/web run test:unit",
+    "test:api": "npm --prefix apps/api run test:e2e",
+    "test:web": "npm --prefix apps/web run test:functional",
+    "test:smoke": "bash scripts/smoke.sh",
+    "test:uat": "npm --prefix apps/web run test:uat",
+    "docker:build": "docker compose build",
+    "docker:up": "docker compose up -d",
+    "docker:prod": "docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

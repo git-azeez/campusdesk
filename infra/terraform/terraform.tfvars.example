@@ -1,0 +1,31 @@
+# Copy to terraform.tfvars and edit. terraform.tfvars is gitignored.
+
+project_id  = "campusdesk-prod"
+region      = "us-west1"   # must stay us-west1 / us-central1 / us-east1 for the free e2-micro
+zone        = "us-west1-a"
+environment = "prod"
+domain      = "campusdesk.eu"
+
+machine_type    = "e2-micro"
+boot_disk_size_gb = 30     # Always Free allowance; larger disks are billed
+
+# --- cost ---
+# Cloud SQL has NO free tier. db-g1-small is roughly USD 25-30/month, and the
+# 10 GB SSD disk adds about USD 1.70/month. See docs/GCP-TERRAFORM.md §1 for the
+# full breakdown and for the $0 self-hosted alternative in infra/gcp/.
+cloudsql_tier              = "db-g1-small"
+cloudsql_availability_type = "ZONAL"   # REGIONAL doubles the price
+cloudsql_disk_size_gb      = 10
+postgres_version           = "POSTGRES_16"
+
+backup_retention_days = 30
+deletion_protection   = true
+
+# Identities allowed to deploy and to SSH over IAP.
+deployer_members = ["user:you@example.com"]
+
+labels = {
+  app        = "campusdesk"
+  managed_by = "terraform"
+  env        = "prod"
+}

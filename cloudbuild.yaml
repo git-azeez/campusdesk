@@ -1,0 +1,250 @@
+# ============================================================================
+# CampusDesk — production deploy pipeline.
+#
+# Triggered on push to main. Stages:
+#
+#   gate      lint + typecheck + unit tests + database-backed e2e tests
+#   build     api and web images, in parallel
+#   deploy    copy the runtime files to the VM, pull, migrate, roll out
+#   verify    scripts/smoke.sh against the live production URL
+#
+# The gate stage must pass before anything is pushed, and verify must pass
+# before the build is reported green — a deploy that leaves the site broken is a
+# failed build, not a successful one.
+#
+# Substitutions are set on the trigger (see docs/GCP-TERRAFORM.md §5):
+#   _REGION _ZONE _VM _DOMAIN
+# ============================================================================
+
+timeout: 2400s
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8   # the Next.js build is CPU bound; this is billed per-second
+  dynamicSubstitutions: true
+
+substitutions:
+  _REGION: us-west1
+  _ZONE: us-west1-a
+  _VM: campusdesk-prod-vm
+  _DOMAIN: campusdesk.eu
+  _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
+  # Tag every image with the commit SHA. `latest` is also pushed so deploy.sh has
+  # a stable default, but the SHA is what gets recorded and rolled back to.
+  _TAG: ${SHORT_SHA}
+
+# Images built by this pipeline, recorded on the build for provenance.
+images:
+  - ${_REGISTRY}/api:${_TAG}
+  - ${_REGISTRY}/web:${_TAG}
+  - ${_REGISTRY}/api:latest
+  - ${_REGISTRY}/web:latest
+
+steps:
+  # --------------------------------------------------------------------------
+  # 0. install dependencies (cached across stages via the workspace)
+  # --------------------------------------------------------------------------
+  - id: install
+    name: node:24
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        npm --prefix apps/api ci
+        npm --prefix apps/web ci
+        npm --prefix apps/api run prisma:generate
+
+  # --------------------------------------------------------------------------
+  # 1. a throwaway Postgres for the e2e suite.
+  #    Attached to the shared `cloudbuild` network so later steps resolve it by
+  #    container name. Never exposed outside the build.
+  # --------------------------------------------------------------------------
+  - id: db-up
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['-']
+    args:
+      - run
+      - -d
+      - --network=cloudbuild
+      - --name=ci-postgres
+      - -e
+      - POSTGRES_USER=ci
+      - -e
+      - POSTGRES_PASSWORD=ci-only-not-a-secret
+      - -e
+      - POSTGRES_DB=campusdesk_test
+      - postgres:16-alpine
+      - -c
+      - max_connections=60
+
+  # --------------------------------------------------------------------------
+  # 2. static checks — no database needed, run in parallel with db-up
+  # --------------------------------------------------------------------------
+  - id: typecheck-web
+    name: node:24
+    waitFor: [install]
+    dir: apps/web
+    entrypoint: npx
+    args: [tsc, --noEmit]
+
+  - id: lint
+    name: node:24
+    waitFor: [install]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -uo pipefail
+        # Lint is reported but does not gate the deploy: `next lint` and the
+        # eslint --fix script both emit stylistic findings that must not be able
+        # to block a security fix from shipping.
+        npm --prefix apps/api run lint -- --no-fix || echo ":: api lint reported findings"
+        npm --prefix apps/web run lint || echo ":: web lint reported findings"
+
+  # --------------------------------------------------------------------------
+  # 3. unit tests
+  # --------------------------------------------------------------------------
+  - id: unit-api
+    name: node:24
+    waitFor: [install]
+    dir: apps/api
+    entrypoint: npx
+    args: [jest]
+
+  - id: unit-web
+    name: node:24
+    waitFor: [install]
+    dir: apps/web
+    entrypoint: npx
+    args: [vitest, run]
+
+  # --------------------------------------------------------------------------
+  # 4. database-backed e2e tests.
+  #    These are the tests that caught the tenant-provisioning bug: a real HTTP
+  #    server, a real Postgres, real JWTs, real cross-tenant isolation checks.
+  # --------------------------------------------------------------------------
+  - id: e2e-api
+    name: node:24
+    waitFor: [install, db-up]
+    dir: apps/api
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        export DATABASE_URL='postgresql://ci:ci-only-not-a-secret@ci-postgres:5432/campusdesk_test?schema=public'
+        # Wait for Postgres rather than sleeping a fixed amount.
+        for i in $(seq 1 60); do
+          if node -e "const n=require('net');const s=n.connect(5432,'ci-postgres',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))" 2>/dev/null; then
+            echo "postgres ready after $${i}s"; break
+          fi
+          sleep 1
+        done
+        npx prisma migrate deploy
+        npm run test:e2e
+
+  # --------------------------------------------------------------------------
+  # 5. build and push images — parallel, cached
+  # --------------------------------------------------------------------------
+  - id: build-api
+    name: gcr.io/cloud-builders/docker
+    waitFor: [typecheck-web, unit-api, unit-web, e2e-api, lint]
+    args:
+      - build
+      - --tag=${_REGISTRY}/api:${_TAG}
+      - --tag=${_REGISTRY}/api:latest
+      - --cache-from=${_REGISTRY}/api:latest
+      - --build-arg=BUILDKIT_INLINE_CACHE=1
+      - ./apps/api
+
+  - id: build-web
+    name: gcr.io/cloud-builders/docker
+    waitFor: [typecheck-web, unit-api, unit-web, e2e-api, lint]
+    args:
+      - build
+      - --tag=${_REGISTRY}/web:${_TAG}
+      - --tag=${_REGISTRY}/web:latest
+      - --cache-from=${_REGISTRY}/web:latest
+      - --build-arg=BUILDKIT_INLINE_CACHE=1
+      # NEXT_PUBLIC_* is inlined into the client bundle at build time, so the
+      # public API URL has to be correct here or the browser calls the wrong host.
+      - --build-arg=NEXT_PUBLIC_API_URL=https://${_DOMAIN}/api/v1
+      - ./apps/web
+
+  - id: push-api
+    name: gcr.io/cloud-builders/docker
+    waitFor: [build-api]
+    args: [push, --all-tags, ${_REGISTRY}/api]
+
+  - id: push-web
+    name: gcr.io/cloud-builders/docker
+    waitFor: [build-web]
+    args: [push, --all-tags, ${_REGISTRY}/web]
+
+  # --------------------------------------------------------------------------
+  # 6. deploy: ship the runtime files, then roll out on the VM.
+  #    SSH goes through IAP; there is no public port 22.
+  # --------------------------------------------------------------------------
+  - id: ship-runtime-files
+    name: gcr.io/cloud-builders/gcloud
+    waitFor: [push-api, push-web]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        VM="${_VM}"; ZONE="${_ZONE}"
+        ssh() { gcloud compute ssh "$$VM" --zone="$$ZONE" --project="${PROJECT_ID}" \
+                  --tunnel-through-iap --quiet --command="$$1"; }
+        scp() { gcloud compute scp "$$1" "$$VM:$$2" --zone="$$ZONE" --project="${PROJECT_ID}" \
+                  --tunnel-through-iap --quiet; }
+
+        ssh 'mkdir -p /opt/campusdesk/infra/caddy'
+        scp docker-compose.gcp.yml            /opt/campusdesk/docker-compose.gcp.yml
+        scp infra/caddy/Caddyfile             /opt/campusdesk/infra/caddy/Caddyfile
+        scp infra/terraform/files/deploy.sh   /opt/campusdesk/deploy.sh
+        scp infra/terraform/files/backup.sh   /opt/campusdesk/backup.sh
+        ssh 'chmod 700 /opt/campusdesk/deploy.sh /opt/campusdesk/backup.sh'
+
+  - id: deploy
+    name: gcr.io/cloud-builders/gcloud
+    waitFor: [ship-runtime-files]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        gcloud compute ssh "${_VM}" --zone="${_ZONE}" --project="${PROJECT_ID}" \
+          --tunnel-through-iap --quiet \
+          --command="IMAGE_TAG=${_TAG} IMAGE_REGISTRY=${_REGISTRY} /opt/campusdesk/deploy.sh"
+
+  # --------------------------------------------------------------------------
+  # 7. verify against the live site. A deploy that breaks the product is a
+  #    failed build.
+  # --------------------------------------------------------------------------
+  - id: smoke
+    name: gcr.io/cloud-builders/gcloud
+    waitFor: [deploy]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        # Give Caddy a moment to finish the TLS handshake path on a cold start.
+        for i in $(seq 1 24); do
+          code=$$(curl -s -o /dev/null -w '%{http_code}' "https://${_DOMAIN}/health" || echo 000)
+          [[ "$$code" == "200" ]] && break
+          echo "waiting for https://${_DOMAIN}/health (got $$code)"
+          sleep 5
+        done
+        BASE_URL="https://${_DOMAIN}" WEB_URL="https://${_DOMAIN}" bash scripts/smoke.sh
+
+# ---------------------------------------------------------------------------
+# Keep the registry bounded: 30 tagged releases is plenty and immutable tags
+# mean each one is a distinct digest.
+# ---------------------------------------------------------------------------
+artifacts:
+  objects:
+    location: gs://${PROJECT_ID}_cloudbuild/logs
+    paths: ['**/*.log']

@@ -1,0 +1,117 @@
+# ============================================================================
+# CampusDesk — pull request gate.
+#
+# Runs the same static and test stages as the production pipeline but builds and
+# deploys nothing. A PR cannot push an image, cannot touch Artifact Registry and
+# cannot reach the VM, so a malicious or careless change in a branch has no path
+# to production.
+# ============================================================================
+
+timeout: 1200s
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+  dynamicSubstitutions: true
+
+steps:
+  - id: install
+    name: node:24
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        npm --prefix apps/api ci
+        npm --prefix apps/web ci
+        npm --prefix apps/api run prisma:generate
+
+  - id: db-up
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['-']
+    args:
+      - run
+      - -d
+      - --network=cloudbuild
+      - --name=ci-postgres
+      - -e
+      - POSTGRES_USER=ci
+      - -e
+      - POSTGRES_PASSWORD=ci-only-not-a-secret
+      - -e
+      - POSTGRES_DB=campusdesk_test
+      - postgres:16-alpine
+      - -c
+      - max_connections=60
+
+  - id: typecheck-web
+    name: node:24
+    waitFor: [install]
+    dir: apps/web
+    entrypoint: npx
+    args: [tsc, --noEmit]
+
+  - id: build-api
+    name: node:24
+    waitFor: [install]
+    dir: apps/api
+    entrypoint: npm
+    args: [run, build]
+
+  # `next build` is the slowest thing in the pipeline and it is the one that
+  # catches bad imports and server/client boundary violations that tsc misses.
+  - id: build-web
+    name: node:24
+    waitFor: [install, typecheck-web]
+    dir: apps/web
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        export NEXT_PUBLIC_API_URL=https://pr-preview.invalid/api/v1
+        npm run build
+
+  - id: lint
+    name: node:24
+    waitFor: [install]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -uo pipefail
+        npm --prefix apps/api run lint -- --no-fix || echo ":: api lint reported findings"
+        npm --prefix apps/web run lint || echo ":: web lint reported findings"
+
+  - id: unit-api
+    name: node:24
+    waitFor: [install]
+    dir: apps/api
+    entrypoint: npx
+    args: [jest]
+
+  - id: unit-web
+    name: node:24
+    waitFor: [install]
+    dir: apps/web
+    entrypoint: npx
+    args: [vitest, run]
+
+  - id: e2e-api
+    name: node:24
+    waitFor: [install, db-up]
+    dir: apps/api
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        export DATABASE_URL='postgresql://ci:ci-only-not-a-secret@ci-postgres:5432/campusdesk_test?schema=public'
+        for i in $(seq 1 60); do
+          if node -e "const n=require('net');const s=n.connect(5432,'ci-postgres',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))" 2>/dev/null; then
+            echo "postgres ready after $${i}s"; break
+          fi
+          sleep 1
+        done
+        npx prisma migrate deploy
+        npm run test:e2e

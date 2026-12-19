@@ -1,0 +1,98 @@
+# ============================================================================
+# CampusDesk — deploy an image that already exists. No build, no test.
+#
+# This is the rollback path. When production is broken at 2am you do not want to
+# wait for a rebuild; you want to point the VM at a digest you have already
+# verified. Run it manually with the tag to deploy:
+#
+#   gcloud builds submit --config=cloudbuild.deploy.yaml \
+#     --substitutions=_DEPLOY_TAG=abc1234,_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu \
+#     --project=<project> .
+#
+# Tags are immutable in Artifact Registry, so a given _DEPLOY_TAG always refers
+# to exactly the bytes that were tested when it was pushed.
+# ============================================================================
+
+timeout: 900s
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  dynamicSubstitutions: true
+
+substitutions:
+  _REGION: us-west1
+  _ZONE: us-west1-a
+  _VM: campusdesk-prod-vm
+  _DOMAIN: campusdesk.eu
+  _DEPLOY_TAG: latest
+  _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
+
+steps:
+  # Fail fast and clearly if the tag was never pushed, rather than letting the VM
+  # pull `latest` and silently roll forward instead of back.
+  - id: assert-tag-exists
+    name: gcr.io/cloud-builders/gcloud
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        for image in api web; do
+          if ! gcloud artifacts docker tags list "${_REGISTRY}/$$image" \
+                 --include-tags --filter="tag=${_DEPLOY_TAG}" \
+                 --format="value(tag)" --project="${PROJECT_ID}" | grep -q "${_DEPLOY_TAG}"; then
+            echo ":: tag ${_DEPLOY_TAG} does not exist for $$image" >&2
+            echo ":: available tags:" >&2
+            gcloud artifacts docker tags list "${_REGISTRY}/$$image" \
+              --include-tags --format="value(tag)" --project="${PROJECT_ID}" >&2 || true
+            exit 1
+          fi
+        done
+        echo "tag ${_DEPLOY_TAG} present for api and web"
+
+  - id: ship-runtime-files
+    name: gcr.io/cloud-builders/gcloud
+    waitFor: [assert-tag-exists]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        ssh() { gcloud compute ssh "${_VM}" --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                  --tunnel-through-iap --quiet --command="$$1"; }
+        scp() { gcloud compute scp "$$1" "${_VM}:$$2" --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                  --tunnel-through-iap --quiet; }
+
+        ssh 'mkdir -p /opt/campusdesk/infra/caddy'
+        scp docker-compose.gcp.yml            /opt/campusdesk/docker-compose.gcp.yml
+        scp infra/caddy/Caddyfile             /opt/campusdesk/infra/caddy/Caddyfile
+        scp infra/terraform/files/deploy.sh   /opt/campusdesk/deploy.sh
+        scp infra/terraform/files/backup.sh   /opt/campusdesk/backup.sh
+        ssh 'chmod 700 /opt/campusdesk/deploy.sh /opt/campusdesk/backup.sh'
+
+  - id: deploy
+    name: gcr.io/cloud-builders/gcloud
+    waitFor: [ship-runtime-files]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        gcloud compute ssh "${_VM}" --zone="${_ZONE}" --project="${PROJECT_ID}" \
+          --tunnel-through-iap --quiet \
+          --command="IMAGE_TAG=${_DEPLOY_TAG} IMAGE_REGISTRY=${_REGISTRY} /opt/campusdesk/deploy.sh"
+
+  - id: smoke
+    name: gcr.io/cloud-builders/gcloud
+    waitFor: [deploy]
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        for i in $(seq 1 24); do
+          code=$$(curl -s -o /dev/null -w '%{http_code}' "https://${_DOMAIN}/health" || echo 000)
+          [[ "$$code" == "200" ]] && break
+          sleep 5
+        done
+        BASE_URL="https://${_DOMAIN}" WEB_URL="https://${_DOMAIN}" bash scripts/smoke.sh
