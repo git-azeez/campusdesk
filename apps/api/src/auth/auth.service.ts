@@ -75,8 +75,16 @@ export class AuthService {
 
   async login(dto: LoginDto, meta: RequestMeta) {
     const email = dto.email.toLowerCase();
+    const code = dto.institutionCode?.trim().toLowerCase();
     const user = await this.prisma.user.findFirst({
-      where: { email, deletedAt: null },
+      where: {
+        email,
+        deletedAt: null,
+        // The same email can exist at two institutions; the code picks between
+        // them. A wrong code falls through to the same 401 as a wrong password,
+        // so it cannot be used to probe which institutions an email belongs to.
+        ...(code ? { institution: { slug: code } } : {}),
+      },
     });
     if (!user) {
       throw new UnauthorizedException('Invalid email or password');

@@ -1,5 +1,6 @@
-'use client';
-
+// Not a client module: it uses no browser-only API, so server components can
+// render it directly. Marking it 'use client' would turn every export into a
+// client reference that cannot be called during prerender.
 import * as React from 'react';
 import { cn } from '@/lib/cn';
 
