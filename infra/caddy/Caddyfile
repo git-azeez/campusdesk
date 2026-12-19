@@ -2,8 +2,8 @@
 # DOMAIN is injected from .env; defaults to campusdesk.eu.
 {
 	email admin@{$DOMAIN:campusdesk.eu}
-	# Stagger both names on one cert so www works without a second challenge.
-	auto_https prefer_wildcard
+	# Both apex and www are listed in one site block below, so Caddy obtains a
+	# single SAN certificate for them and one HTTP-01 challenge covers both.
 	admin off
 	servers {
 		protocols h1 h2 h3
@@ -17,15 +17,19 @@
 	}
 }
 
-# Security + caching headers applied to every response.
+# Security headers applied to every response. The `header` directive has to sit
+# inside the snippet: `import` splices these lines in as site-level directives,
+# and a bare `-Server` or `X-Frame-Options` is not one.
 (header) {
-	-Server
-	Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-	X-Content-Type-Options "nosniff"
-	X-Frame-Options "SAMEORIGIN"
-	Referrer-Policy "strict-origin-when-cross-origin"
-	Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
-	Cross-Origin-Opener-Policy "same-origin"
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+		Cross-Origin-Opener-Policy "same-origin"
+	}
 }
 
 # --- public entrypoints -------------------------------------------------------
@@ -40,7 +44,6 @@ https://{$DOMAIN:campusdesk.eu}, https://www.{$DOMAIN:campusdesk.eu} {
 	handle /api/* {
 		reverse_proxy api:4000 {
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-Proto {scheme}
 		}
 	}
 
@@ -51,7 +54,6 @@ https://{$DOMAIN:campusdesk.eu}, https://www.{$DOMAIN:campusdesk.eu} {
 	handle {
 		reverse_proxy web:3000 {
 			header_up X-Real-IP {remote_host}
-			header_up X-Forwarded-Proto {scheme}
 		}
 	}
 
