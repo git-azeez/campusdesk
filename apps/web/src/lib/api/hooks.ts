@@ -591,11 +591,11 @@ export function useUsers(params: api.UserListParams = {}, options: QueryOptions<
   });
 }
 
-/** Assignee pickers need the staff list; small and cacheable. */
+/** Assignee pickers need the desk roster; small and cacheable. */
 export function useAssignableUsers(enabled = true) {
   return useApiQuery<Paginated<User>>(
     [...qk.usersAll(), 'assignable'] as QueryKey,
-    () => api.listUsers({ role: 'STAFF', pageSize: 200, isActive: true }),
+    () => api.listAssignableUsers(),
     { enabled, staleTime: 5 * 60_000 },
   );
 }

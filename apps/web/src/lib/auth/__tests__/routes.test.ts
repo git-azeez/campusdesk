@@ -194,6 +194,53 @@ describe('POST /api/auth/refresh', () => {
     expect(setCookies(res)).toContain('Max-Age=0');
   });
 
+  it('returns 502 and keeps the cookie when the API is unreachable', async () => {
+    // apiProxy turns a thrown fetch into a 502. The token was never judged, so a
+    // momentary blip must not end the session by clearing the jar.
+    fetchMock.mockRejectedValue(new Error('ECONNREFUSED'));
+
+    const res = await refreshPost(refreshRequest({ cookie: 'cd_refresh=still-good' }));
+
+    expect(res.status).toBe(502);
+    const cookie = setCookies(res);
+    expect(cookie).not.toContain('Max-Age=0');
+    expect(cookie).not.toContain('cd_refresh=');
+  });
+
+  it('persists the rotated token when the refresh lands but /auth/me is unreachable', async () => {
+    // Upstream has already spent the presented token here. Dropping the rotation
+    // would leave the browser holding a revoked token, and presenting that again
+    // trips reuse detection and revokes every session the user has.
+    fetchMock.mockImplementation(async (input: unknown) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) return json(200, { accessToken: 'new-access', refreshToken: 'new-refresh' });
+      throw new Error('ECONNRESET');
+    });
+
+    const res = await refreshPost(refreshRequest({ cookie: 'cd_refresh=old-refresh' }));
+
+    expect(res.status).toBe(502);
+    const cookie = setCookies(res);
+    expect(cookie).toContain('cd_refresh=new-refresh');
+    expect(cookie).not.toContain('Max-Age=0');
+  });
+
+  it('passes a throttled refresh through as 429 and keeps the cookie', async () => {
+    // Regression: the auth routes are rate limited, and a 429 used to be read as
+    // an expired session — the handler cleared a perfectly valid cookie and
+    // dumped the user on /login. A throttle is not a verdict on the credential.
+    fetchMock.mockResolvedValue(
+      json(429, { statusCode: 429, error: 'Too Many Requests', message: 'Too Many Requests' }),
+    );
+
+    const res = await refreshPost(refreshRequest({ cookie: 'cd_refresh=still-good' }));
+
+    expect(res.status).toBe(429);
+    const cookie = setCookies(res);
+    expect(cookie).not.toContain('Max-Age=0');
+    expect(cookie).not.toContain('cd_refresh=');
+  });
+
   it('blocks a cross-site refresh with 403', async () => {
     const res = await refreshPost(refreshRequest({ 'sec-fetch-site': 'cross-site', cookie: 'cd_refresh=tok' }));
     expect(res.status).toBe(403);

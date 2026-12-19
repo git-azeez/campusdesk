@@ -19,7 +19,13 @@ import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { UpdateMeDto } from './dto/update-me.dto';
 
-/** Tight limit on every auth route (credential stuffing defence). */
+/**
+ * Tight limit by default on every auth route (credential stuffing defence), so a
+ * route added later inherits the safe value. The two routes below override it
+ * because the browser calls them automatically — `refresh` on every
+ * SessionProvider mount and after any 401, `me` immediately after each `refresh`
+ * — so a 10/min cap signs a user out for simply having the app open.
+ */
 @Throttle({ default: { limit: 10, ttl: 60_000 } })
 @Controller('auth')
 export class AuthController {
@@ -43,6 +49,13 @@ export class AuthController {
     });
   }
 
+  /**
+   * Not a stuffing vector: the presented token is an unguessable 256-bit opaque
+   * string and reuse detection revokes every session of the user on a replay, so
+   * the loose cap costs nothing and keeps a burst of automatic refreshes (several
+   * tabs open, a flurry of expired access tokens) from locking the user out.
+   */
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
   @Public()
   @HttpCode(200)
   @Post('refresh')
@@ -60,6 +73,8 @@ export class AuthController {
     await this.authService.logout(dto.refreshToken);
   }
 
+  /** Paired with `refresh` by the web proxy, so it needs the same headroom. */
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
   @Get('me')
   me(@CurrentUser() user: AuthUser) {
     return this.authService.me(user.sub);

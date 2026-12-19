@@ -47,6 +47,13 @@ export class TicketsController {
     return this.ticketsService.metrics(user);
   }
 
+  // Declared before ':id' so it is not swallowed by the parameterised route.
+  @Roles(Role.STAFF)
+  @Get('assignees')
+  assignees(@CurrentUser() user: AuthUser) {
+    return this.ticketsService.assignees(user);
+  }
+
   @Get()
   findAll(@CurrentUser() user: AuthUser, @Query() query: QueryTicketsDto) {
     return this.ticketsService.findAll(user, query);

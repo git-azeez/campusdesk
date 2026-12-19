@@ -27,7 +27,8 @@ export interface Institution {
   primaryColor: string;
   address?: string | null;
   country?: string | null;
-  plan: string;
+  /** Only returned to ADMIN and above; the branding projection omits it. */
+  plan?: string;
   isActive: boolean;
   settings?: Record<string, unknown>;
   createdAt: string;

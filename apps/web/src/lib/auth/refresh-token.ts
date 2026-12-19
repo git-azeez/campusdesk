@@ -16,6 +16,17 @@ export interface RefreshResult {
   accessToken: string;
 }
 
+/**
+ * Why a refresh did not yield a session. `expired` means the API judged the token
+ * and rejected it, so the session really is gone. `unreachable` means the request
+ * never got an answer: the refresh cookie is still valid, and treating that as a
+ * sign-out would throw away a good session because the API blipped.
+ */
+export type RefreshOutcome =
+  | { kind: 'ok'; result: RefreshResult }
+  | { kind: 'expired' }
+  | { kind: 'unreachable' };
+
 type SessionLostListener = (reason: 'expired' | 'network') => void;
 
 const listeners = new Set<SessionLostListener>();
@@ -38,50 +49,80 @@ function emitSessionLost(reason: 'expired' | 'network') {
   });
 }
 
-let inflight: Promise<RefreshResult | null> | null = null;
+/**
+ * "No verdict on the credential." 502/503/504 mean the API never answered; 429
+ * means it answered but declined to do the work right now. In all four cases the
+ * refresh token is still live, so this must never be reported as `expired`.
+ */
+const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+const RETRY_DELAY_MS = 400;
+
+async function attempt(): Promise<RefreshOutcome> {
+  try {
+    const res = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      credentials: 'include',
+      cache: 'no-store',
+    });
+
+    if (RETRYABLE_STATUS.has(res.status)) return { kind: 'unreachable' };
+    if (!res.ok) return { kind: 'expired' };
+
+    const body = (await res.json()) as Partial<RefreshResult>;
+    if (!body?.accessToken || !body?.user) return { kind: 'expired' };
+
+    tokenStore.set(body.accessToken);
+    return { kind: 'ok', result: { user: body.user, accessToken: body.accessToken } };
+  } catch {
+    // Offline, or the proxy itself failed. Either way there is no verdict on the
+    // token, so keep the one we have — it may still be valid.
+    return { kind: 'unreachable' };
+  }
+}
+
+let inflight: Promise<RefreshOutcome> | null = null;
+
+/**
+ * Performs (or joins) a single refresh, retrying once when the API could not be
+ * reached. Retrying is safe because `/api/auth/refresh` only answers 502 when it
+ * could not reach the API — nothing was rotated — or when it has already stored
+ * the rotated token in the cookie. Either way the jar holds a valid token, so a
+ * second attempt presents a live token rather than a spent one.
+ */
+export async function performRefreshDetailed(): Promise<RefreshOutcome> {
+  if (typeof window === 'undefined') return { kind: 'unreachable' };
+  if (inflight) return inflight;
+
+  inflight = (async () => {
+    let outcome = await attempt();
+    if (outcome.kind === 'unreachable') {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+      outcome = await attempt();
+    }
+
+    if (outcome.kind === 'expired') {
+      tokenStore.clear();
+      emitSessionLost('expired');
+    } else if (outcome.kind === 'unreachable') {
+      emitSessionLost('network');
+    }
+    return outcome;
+  })();
+
+  try {
+    return await inflight;
+  } finally {
+    inflight = null;
+  }
+}
 
 /**
  * Performs (or joins) a single refresh. Resolves `null` when there is no usable
  * session; callers must treat that as "signed out".
  */
 export function performRefresh(): Promise<RefreshResult | null> {
-  if (typeof window === 'undefined') return Promise.resolve(null);
-  if (inflight) return inflight;
-
-  inflight = (async () => {
-    try {
-      const res = await fetch('/api/auth/refresh', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        credentials: 'include',
-        cache: 'no-store',
-      });
-
-      if (!res.ok) {
-        tokenStore.clear();
-        emitSessionLost('expired');
-        return null;
-      }
-
-      const body = (await res.json()) as Partial<RefreshResult>;
-      if (!body?.accessToken || !body?.user) {
-        tokenStore.clear();
-        emitSessionLost('expired');
-        return null;
-      }
-
-      tokenStore.set(body.accessToken);
-      return { user: body.user, accessToken: body.accessToken };
-    } catch {
-      // Offline / API down. Keep the token we have (it may still be valid) and
-      // let the caller surface a network error rather than signing the user out.
-      return null;
-    } finally {
-      inflight = null;
-    }
-  })();
-
-  return inflight;
+  return performRefreshDetailed().then((outcome) => (outcome.kind === 'ok' ? outcome.result : null));
 }
 
 /** Used by the API client on a 401: returns a fresh token, or null. */

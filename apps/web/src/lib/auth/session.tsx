@@ -143,8 +143,16 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // A rejected refresh anywhere in the app means "signed out".
-  React.useEffect(() => onSessionLost(() => signOutLocally()), [signOutLocally]);
+  // Only a rejected refresh means "signed out". `network` means the API never
+  // answered, which is not evidence the session is gone — signing out on a blip
+  // discards a valid refresh cookie and dumps the user on /login.
+  React.useEffect(
+    () =>
+      onSessionLost((reason) => {
+        if (reason === 'expired') signOutLocally();
+      }),
+    [signOutLocally],
+  );
 
   const adopt = React.useCallback((result: RefreshResult) => {
     setUserState(result.user);

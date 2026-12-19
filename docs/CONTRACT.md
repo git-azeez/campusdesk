@@ -55,8 +55,10 @@ request body, query param or header. A user may only read/write rows whose
 `PATCH /users/:id` · `DELETE /users/:id` (soft) · `POST /users/:id/restore`
 `PATCH /users/:id/deactivate` `{ isActive }`
 
-### Institution — `/institution` (ADMIN+)
+### Institution — `/institution` (read: all authenticated; write: ADMIN+)
 `GET /institution` · `PATCH /institution` `{ name?, website?, supportEmail?, logoUrl?, primaryColor?, address?, country?, settings? }`
+  - Always scoped to the caller's own institution. Below ADMIN the response is a branding projection (`name`, `slug`, `logoUrl`, `primaryColor`, `website`, `supportEmail`, `address`, `country`) because the portal chrome renders it for every role; `plan` and `settings` are ADMIN+ only.
+  - `ticketSeq` is never returned to any client — it backs `CD-<year>-<n>`, and publishing it would make future references predictable.
 
 ### Departments — `/departments` (read: all authenticated; write: ADMIN+)
 CRUD + `POST /departments/:id/restore`
@@ -78,6 +80,8 @@ Shape: `{ id, name, slug, description, icon, defaultSlaHours, defaultDepartmentI
 `POST /tickets/:id/rate` `{ rating: 1..5, comment? }` — ticket author only, status must be RESOLVED/CLOSED
 `POST /tickets/:id/attachments` multipart field `file` (max 10 MB) → `Attachment`
 `GET /tickets/metrics` → see below (STAFF+)
+`GET /tickets/assignees` → bare array of `{ id, firstName, lastName, email, role, avatarUrl }` (STAFF+)
+  - The assignee picker's roster: active `STAFF`/`ADMIN` of the caller's own institution. Deliberately not `GET /users?role=STAFF` — `/users` is the ADMIN-only management collection, so a desk user would get a 403 and the picker would render a single dead "Unassigned" option.
 
 `GET /tickets/metrics` returns:
 ```json

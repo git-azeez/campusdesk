@@ -242,6 +242,89 @@ describe('Tickets, tenancy and lifecycle (e2e)', () => {
     ).toBe(true);
   });
 
+  // The assignee picker is the one user read a desk role needs, and `GET /users`
+  // is ADMIN-only because it is the management surface. Without this route the
+  // picker renders a single dead "Unassigned" option for every staff member.
+  it('GET /tickets/assignees gives desk staff a roster, and nothing more', async () => {
+    const res = await request(http)
+      .get(`${API}/tickets/assignees`)
+      .set(auth(staffAToken))
+      .expect(200);
+
+    const roster = res.body as Array<Record<string, unknown>>;
+    expect(roster.length).toBeGreaterThan(0);
+    expect(roster.map((u) => u.id)).toContain(staffAId);
+    expect(roster.every((u) => u.role === 'STAFF' || u.role === 'ADMIN')).toBe(true);
+    expect(Object.keys(roster[0]).sort()).toEqual([
+      'avatarUrl',
+      'email',
+      'firstName',
+      'id',
+      'lastName',
+      'role',
+    ]);
+    expect(roster[0]).not.toHaveProperty('passwordHash');
+  });
+
+  it('GET /tickets/assignees is refused for students and hides other tenants', async () => {
+    await request(http)
+      .get(`${API}/tickets/assignees`)
+      .set(auth(s1Token))
+      .expect(403);
+
+    const other = await request(http)
+      .get(`${API}/tickets/assignees`)
+      .set(auth(adminBToken))
+      .expect(200);
+    expect((other.body as Array<{ id: string }>).map((u) => u.id)).not.toContain(staffAId);
+  });
+
+  it('GET /users stays admin-only now that assignees has its own route', async () => {
+    await request(http).get(`${API}/users`).set(auth(staffAToken)).expect(403);
+    await request(http).get(`${API}/users`).set(auth(adminAToken)).expect(200);
+  });
+
+  it('GET /institution serves branding to every role but keeps the counter and config back', async () => {
+    // The portal chrome renders the logo and brand colour for students too, so a
+    // 403 here was a failed request on every page load for every non-admin.
+    for (const token of [s1Token, staffAToken, adminAToken]) {
+      const res = await request(http)
+        .get(`${API}/institution`)
+        .set(auth(token))
+        .expect(200);
+      expect(res.body.name).toBeTruthy();
+      expect(res.body.primaryColor).toMatch(/^#[0-9a-f]{6}$/i);
+      // ticketSeq backs CD-<year>-<n>; publishing it makes refs predictable.
+      expect(res.body).not.toHaveProperty('ticketSeq');
+    }
+
+    const student = await request(http)
+      .get(`${API}/institution`)
+      .set(auth(s1Token))
+      .expect(200);
+    expect(student.body).not.toHaveProperty('plan');
+    expect(student.body).not.toHaveProperty('settings');
+
+    const admin = await request(http)
+      .get(`${API}/institution`)
+      .set(auth(adminAToken))
+      .expect(200);
+    expect(admin.body.plan).toBeTruthy();
+  });
+
+  it('PATCH /institution stays admin-only', async () => {
+    await request(http)
+      .patch(`${API}/institution`)
+      .set(auth(staffAToken))
+      .send({ name: 'Renamed by staff' })
+      .expect(403);
+    await request(http)
+      .patch(`${API}/institution`)
+      .set(auth(s1Token))
+      .send({ name: 'Renamed by a student' })
+      .expect(403);
+  });
+
   it('staff comments set firstReplyAt; internal notes stay hidden from students', async () => {
     await request(http)
       .post(`${API}/tickets/${t1Id}/comments`)

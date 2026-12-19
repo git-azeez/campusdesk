@@ -41,7 +41,9 @@ coverage/
 test-results/
 playwright-report/
 blob-report/
-playwright/.cache/
+# Anchored patterns (any containing a slash) only match at the repo root, so the
+# web workspace's cache needs the ** prefix to be ignored at all.
+**/playwright/.cache/
 
 # os / editors
 .DS_Store

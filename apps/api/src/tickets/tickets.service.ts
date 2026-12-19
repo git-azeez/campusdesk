@@ -632,6 +632,34 @@ export class TicketsService {
     return updated;
   }
 
+  // ------------------------------------------------------------- assignees
+
+  /**
+   * The assignee picker for the desk. `GET /users` stays ADMIN-only because it is
+   * the user-management surface, so triage gets a narrower read here: active desk
+   * members of the caller's own institution, and only the fields a picker renders.
+   */
+  async assignees(actor: AuthUser) {
+    return this.prisma.user.findMany({
+      where: {
+        ...tenantWhere(actor),
+        isActive: true,
+        deletedAt: null,
+        role: { in: [Role.STAFF, Role.ADMIN] },
+      },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        role: true,
+        avatarUrl: true,
+      },
+      orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }],
+      take: 200,
+    });
+  }
+
   // --------------------------------------------------------------- metrics
 
   async metrics(actor: AuthUser) {

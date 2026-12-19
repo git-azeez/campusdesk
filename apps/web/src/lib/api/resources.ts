@@ -266,6 +266,15 @@ export function listUsers(params: UserListParams = {}): Promise<Paginated<User>>
   return apiList<User>('/users', { query: params as QueryParams });
 }
 
+/**
+ * Assignee pickers. Deliberately not `listUsers({ role: 'STAFF' })`: `/users` is
+ * the ADMIN-only management collection, so a desk user asking for it gets a 403
+ * and the picker silently renders a single "Unassigned" option.
+ */
+export function listAssignableUsers(): Promise<Paginated<User>> {
+  return apiList<User>('/tickets/assignees');
+}
+
 export interface CreateUserInput {
   email: string;
   password: string;

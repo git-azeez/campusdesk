@@ -7,7 +7,7 @@
  * network itself fails.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isRefreshing, onSessionLost, performRefresh, refreshAccessToken } from '../refresh-token';
+import { isRefreshing, onSessionLost, performRefresh, performRefreshDetailed, refreshAccessToken } from '../refresh-token';
 import { tokenStore } from '@/lib/api/tokenStore';
 
 function json(status: number, body: unknown): Response {
@@ -72,7 +72,7 @@ describe('performRefresh', () => {
     expect(lost).toHaveBeenCalledWith('expired');
   });
 
-  it('keeps the existing token and stays silent when the network fails', async () => {
+  it('keeps the token and reports a network failure when the API never answers', async () => {
     tokenStore.set('maybe-still-valid');
     const lost = vi.fn();
     onSessionLost(lost);
@@ -80,6 +80,49 @@ describe('performRefresh', () => {
 
     await expect(performRefresh()).resolves.toBeNull();
     expect(tokenStore.get()).toBe('maybe-still-valid');
+    // 'network', never 'expired': the shell only signs out on the latter.
+    expect(lost).toHaveBeenCalledWith('network');
+    expect(lost).not.toHaveBeenCalledWith('expired');
+    // One retry before giving up.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a 502 from the proxy as unreachable, not as an expired session', async () => {
+    tokenStore.set('maybe-still-valid');
+    const lost = vi.fn();
+    onSessionLost(lost);
+    fetchMock.mockResolvedValue(json(502, { statusCode: 502, message: 'The CampusDesk API did not respond.' }));
+
+    await expect(performRefreshDetailed()).resolves.toEqual({ kind: 'unreachable' });
+    expect(tokenStore.get()).toBe('maybe-still-valid');
+    expect(lost).toHaveBeenCalledWith('network');
+  });
+
+  it('treats a 429 throttle as unreachable, not as an expired session', async () => {
+    // The auth routes are rate limited. Being throttled is not a verdict on the
+    // refresh token, so the user must stay signed in and simply retry.
+    tokenStore.set('maybe-still-valid');
+    const lost = vi.fn();
+    onSessionLost(lost);
+    fetchMock.mockResolvedValue(json(429, { statusCode: 429, message: 'Too Many Requests' }));
+
+    await expect(performRefreshDetailed()).resolves.toEqual({ kind: 'unreachable' });
+    expect(tokenStore.get()).toBe('maybe-still-valid');
+    expect(lost).toHaveBeenCalledWith('network');
+    expect(lost).not.toHaveBeenCalledWith('expired');
+  });
+
+  it('recovers when the retry after a 502 reaches the API', async () => {
+    const lost = vi.fn();
+    onSessionLost(lost);
+    fetchMock
+      .mockResolvedValueOnce(json(502, { statusCode: 502, message: 'upstream unreachable' }))
+      .mockResolvedValueOnce(json(200, { accessToken: 'access-2', user: DEMO_USER }));
+
+    const result = await performRefresh();
+
+    expect(result).toEqual({ accessToken: 'access-2', user: DEMO_USER });
+    expect(tokenStore.get()).toBe('access-2');
     expect(lost).not.toHaveBeenCalled();
   });
 
