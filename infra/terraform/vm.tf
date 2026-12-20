@@ -60,6 +60,12 @@ resource "google_compute_instance" "app" {
     # so access is auditable and revocable without touching the instance.
     enable-oslogin = "TRUE"
 
+    # The deploy watcher reports rollout results as guest attributes
+    # (campusdesk/deployed-request, campusdesk/deploy-error); without this key
+    # the guest agent refuses the writes and Cloud Build's wait-for-vm step
+    # polls a 404 forever.
+    enable-guest-attributes = "TRUE"
+
     startup-script = templatefile("${path.module}/files/startup.sh", {
       project           = var.project_id
       region            = var.region
