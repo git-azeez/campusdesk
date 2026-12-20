@@ -242,7 +242,7 @@ steps:
         for i in $(seq 1 60); do
           OUT=$$(gcloud compute instances get-guest-attributes "${_VM}" \
                  --zone="${_ZONE}" --project="${PROJECT_ID}" \
-                 --query-key=campusdesk --format="value(name,value)" 2>/dev/null || true)
+                 --query-path=campusdesk/ --format="value(name,value)" 2>/dev/null || true)
           if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
             echo "VM deployed $$REQ after ~$$((i * 15))s"
             exit 0
