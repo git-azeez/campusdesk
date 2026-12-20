@@ -52,11 +52,11 @@ output "super_admin_password_secret" {
 }
 
 output "first_deploy_command" {
-  description = "Run this ONCE after the first apply. The GitHub trigger only fires on a push, so a brand-new project has no images until you submit the full pipeline by hand."
-  value       = "gcloud builds submit --config=cloudbuild.yaml --substitutions=_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_REGION=${var.region},_DOMAIN=${var.domain} --project=${var.project_id} ."
+  description = "Run this ONCE after the first apply, from the repo root, with HEAD pushed to GitHub (the VM watcher fetches runtime files at _COMMIT_SHA from raw.githubusercontent). The GitHub trigger only fires on a push, so a brand-new project has no images until you submit the full pipeline by hand."
+  value       = "gcloud builds submit --config=cloudbuild.yaml --substitutions=_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_REGION=${var.region},_DOMAIN=${var.domain},_TAG=$(git rev-parse --short HEAD),_COMMIT_SHA=$(git rev-parse HEAD) --project=${var.project_id} ."
 }
 
 output "deploy_command" {
-  description = "Re-deploy images that already exist in the registry, without building or testing. Needs a prior successful build — on a fresh project use first_deploy_command instead, because this one asserts the tag exists and fails fast if it does not."
-  value       = "gcloud builds submit --config=cloudbuild.deploy.yaml --substitutions=_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_REGION=${var.region},_DOMAIN=${var.domain} --project=${var.project_id} ."
+  description = "Re-deploy the commit currently checked out, without building or testing: asserts the image tag exists, then points the VM at it. Needs a prior successful build of that commit — on a fresh project use first_deploy_command instead."
+  value       = "gcloud builds submit --config=cloudbuild.deploy.yaml --substitutions=_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_REGION=${var.region},_DOMAIN=${var.domain},_DEPLOY_TAG=$(git rev-parse --short HEAD),_DEPLOY_REF=$(git rev-parse HEAD) --project=${var.project_id} ."
 }

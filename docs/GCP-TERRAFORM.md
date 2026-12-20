@@ -191,9 +191,15 @@ dig +short campusdesk.eu A             # must return that IP
 
 terraform output first_deploy_command  # prints the exact command, substitutions filled in
 gcloud builds submit --config=cloudbuild.yaml \
-  --substitutions=_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_REGION=us-west1,_DOMAIN=campusdesk.eu \
+  --substitutions=_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_REGION=us-west1,_DOMAIN=campusdesk.eu,_TAG=$(git rev-parse --short HEAD),_COMMIT_SHA=$(git rev-parse HEAD) \
   --project="$PROJECT_ID" .
 ```
+
+On a manual submit the built-in `SHORT_SHA`/`COMMIT_SHA` variables are empty, so
+`_TAG` and `_COMMIT_SHA` must be passed explicitly (the pipeline fails fast in
+its first step if they are missing), and HEAD must already be pushed to GitHub —
+the VM's watcher fetches the runtime files from that commit. Repo-triggered
+builds get both automatically.
 
 That one run does the whole thing: gate (lint, typecheck, unit, database-backed
 e2e) → build both images → push with an immutable tag → write `deploy-request`
@@ -402,7 +408,7 @@ Deliberately **not** done, so the gap is visible rather than assumed:
 | `Repository mapping does not exist` on a trigger | The repository is not connected, so the trigger has no v2 repository to point at | Connect the repository and set `github_repository_id` (§3), then re-apply |
 | `Error 400 … invalidFlagName` on the SQL instance | A `database_flags` entry is not in the Cloud SQL Postgres flags list — `statement_timeout`, for example, is not a Cloud SQL flag | Check the flag against the Cloud SQL flags page, then remove or replace it |
 | `Role roles/iap.securedTunnelUser is not supported for this resource` | Either `iap.googleapis.com` is not enabled, or the organization gates the role (confirmed when the API shows enabled in state and the grant still 400s) | First: `gcloud services enable iap.googleapis.com --project=<project_id>` and re-apply. If it still fails, set `iap_ssh_enabled = false` in `terraform.tfvars` and re-apply — the stack then runs fully without IAP: no SSH at all, deploys are pull-based via the VM watcher |
-| `wait-for-vm` times out or reports a deploy failure | The watcher on the VM could not fetch files, pull images or roll out | `gcloud compute instances get-guest-attributes <vm> --zone=<zone> --namespace=campusdesk --project=<project>` shows the watcher's last state, including the failure note; the full log lives at `/var/log/campusdesk-deploy.log` on the VM; the watcher retries a failed request every 5 minutes |
+| `wait-for-vm` times out or reports a deploy failure | The watcher on the VM could not fetch files, pull images or roll out | `gcloud compute instances get-guest-attributes <vm> --zone=<zone> --query-key=campusdesk --project=<project>` shows the watcher's last state, including the failure note; the full log lives at `/var/log/campusdesk-deploy.log` on the VM; the watcher retries a failed request every 5 minutes |
 | VM boots but no containers | `.env` not rendered or no deploy-request yet | The startup script re-renders `.env` on every boot: `gcloud compute instances reset <vm>`; check the watcher with the guest-attributes command above |
 | `Constraint constraints/compute.vmExternalIpAccess violated` | An org policy forbids external IPs on VMs. This Terraform stack no longer triggers it — the VM has no `access_config` and the NLB holds the public IP — so if you see it you are running the path-B scripts in `infra/gcp/`, which attach an external IP directly to the VM | Use this Terraform path, or have the org admin exempt the project; allow-listing a single instance: `gcloud org-policies allow compute.vmExternalIpAccess projects/<project_id>/zones/<zone>/instances/<vm-name> --project=<project_id>` |
 | Cloud SQL creation hangs ~10 min | Private services access allocation | Normal on first apply in a project |

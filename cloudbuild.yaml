@@ -32,7 +32,12 @@ substitutions:
   _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
   # Tag every image with the commit SHA. `latest` is also pushed so deploy.sh has
   # a stable default, but the SHA is what gets recorded and rolled back to.
+  # SHORT_SHA and COMMIT_SHA are only populated for builds triggered from a
+  # connected repository; on a manual `gcloud builds submit` they are empty, so
+  # both are passed in explicitly via --substitutions (see the deploy commands in
+  # `terraform output`).
   _TAG: ${SHORT_SHA}
+  _COMMIT_SHA: ${COMMIT_SHA}
 
 # Images built by this pipeline, recorded on the build for provenance.
 images:
@@ -43,7 +48,27 @@ images:
 
 steps:
   # --------------------------------------------------------------------------
-  # 0. install dependencies (cached across stages via the workspace)
+  # 0a. On a manual `gcloud builds submit` the built-in SHORT_SHA/COMMIT_SHA are
+  #     empty; fail in seconds instead of after a 10-minute build.
+  # --------------------------------------------------------------------------
+  - id: assert-substitutions
+    name: node:24
+    waitFor: ['-']
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        if [[ -z "${_TAG}" || -z "${_COMMIT_SHA}" ]]; then
+          echo ":: _TAG and _COMMIT_SHA are empty — manual submits must pass them," >&2
+          echo ":: e.g. --substitutions=_TAG=$(git rev-parse --short HEAD),_COMMIT_SHA=$(git rev-parse HEAD),..." >&2
+          echo ":: (run \`terraform output first_deploy_command\` for the full command)" >&2
+          exit 1
+        fi
+        echo "deploying ${_COMMIT_SHA} as image tag ${_TAG}"
+
+  # --------------------------------------------------------------------------
+  # 0b. install dependencies (cached across stages via the workspace)
   # --------------------------------------------------------------------------
   - id: install
     name: node:24
@@ -199,8 +224,8 @@ steps:
         set -euo pipefail
         gcloud compute instances add-metadata "${_VM}" \
           --zone="${_ZONE}" --project="${PROJECT_ID}" \
-          --metadata="deploy-request=${COMMIT_SHA}:${_TAG}"
-        echo "deploy-request=${COMMIT_SHA}:${_TAG} written to ${_VM}"
+          --metadata="deploy-request=${_COMMIT_SHA}:${_TAG}"
+        echo "deploy-request=${_COMMIT_SHA}:${_TAG} written to ${_VM}"
 
   - id: wait-for-vm
     name: gcr.io/cloud-builders/gcloud
@@ -210,13 +235,13 @@ steps:
       - -c
       - |
         set -euo pipefail
-        REQ="${COMMIT_SHA}:${_TAG}"
+        REQ="${_COMMIT_SHA}:${_TAG}"
         # The watcher polls every 15s, then pulls + migrates + rolls out; 15
         # minutes covers a cold VM. Guest attributes need no IAM on the VM side.
         for i in $(seq 1 60); do
           OUT=$$(gcloud compute instances get-guest-attributes "${_VM}" \
                  --zone="${_ZONE}" --project="${PROJECT_ID}" \
-                 --namespace=campusdesk --format="value(name,value)" 2>/dev/null || true)
+                 --query-key=campusdesk --format="value(name,value)" 2>/dev/null || true)
           if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
             echo "VM deployed $$REQ after ~$$((i * 15))s"
             exit 0
