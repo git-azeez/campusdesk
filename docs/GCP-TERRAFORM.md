@@ -359,6 +359,8 @@ Deliberately **not** done, so the gap is visible rather than assumed:
 | Symptom | Cause | Fix |
 |---|---|---|
 | `terraform apply` fails on the triggers | Cloud Build GitHub App not installed | §3, then re-apply |
+| `Error 400 … invalidFlagName` on the SQL instance | A `database_flags` entry is not in the Cloud SQL Postgres flags list — `statement_timeout`, for example, is not a Cloud SQL flag | Check the flag against the Cloud SQL flags page, then remove or replace it |
+| `Role roles/iap.securedTunnelUser is not supported for this resource` | `iap.googleapis.com` is not enabled in the project, so its roles cannot be granted | `gcloud services enable iap.googleapis.com --project=<project_id>`, or confirm your checkout has the `google_project_service` block in `main.tf`; re-apply |
 | Cloud SQL creation hangs ~10 min | Private services access allocation | Normal on first apply in a project |
 | VM boots but no containers | `.env` not rendered | `sudo /opt/campusdesk/render-env.sh` on the VM |
 | API unhealthy, `ECONNREFUSED` on 5432 | VM not in the VPC, or SQL instance still provisioning | Check `terraform output cloudsql_private_ip` and `nc -vz <ip> 5432` from the VM |

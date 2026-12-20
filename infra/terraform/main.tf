@@ -92,12 +92,15 @@ resource "google_project_iam_member" "build" {
 }
 
 # Humans who are allowed to trigger and read deployments.
+# These roles belong to the APIs above, so on a fresh project the grants must
+# wait for the enablements to land or the IAM call fails with a 400.
 resource "google_project_iam_member" "deployer" {
   for_each = toset(var.deployer_members)
 
-  project = var.project_id
-  role    = "roles/cloudbuild.builds.editor"
-  member  = each.value
+  project    = var.project_id
+  role       = "roles/cloudbuild.builds.editor"
+  member     = each.value
+  depends_on = [google_project_service.required]
 }
 
 # OS Login instead of project-wide SSH keys: access is granted per-identity,
@@ -105,15 +108,17 @@ resource "google_project_iam_member" "deployer" {
 resource "google_project_iam_member" "oslogin" {
   for_each = toset(var.deployer_members)
 
-  project = var.project_id
-  role    = "roles/compute.osLogin"
-  member  = each.value
+  project    = var.project_id
+  role       = "roles/compute.osLogin"
+  member     = each.value
+  depends_on = [google_project_service.required]
 }
 
 resource "google_project_iam_member" "iap_ssh" {
   for_each = toset(var.deployer_members)
 
-  project = var.project_id
-  role    = "roles/iap.securedTunnelUser"
-  member  = each.value
+  project    = var.project_id
+  role       = "roles/iap.securedTunnelUser"
+  member     = each.value
+  depends_on = [google_project_service.required]
 }

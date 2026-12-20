@@ -352,11 +352,14 @@ Three caveats worth knowing before you commit:
    comfortable. On path B the same VM also runs Postgres (256 MB) *and* executes
    `next build`, which needs the 2 GB swapfile `infra/gcp/bootstrap.sh` creates
    and takes 5–10 minutes. Both work; path B is the slow one.
-3. **Cloud SQL sets `statement_timeout` and `idle_in_transaction_session_timeout`
-   to 60 s** (`infra/terraform/cloudsql.tf`) so a runaway query cannot hold the
-   instance. `prisma migrate deploy` runs inside that budget on every deploy; a
-   future migration that needs longer than a minute must raise the flag or be
-   applied out of band.
+3. **Cloud SQL sets `idle_in_transaction_session_timeout` to 60 s**
+   (`infra/terraform/cloudsql.tf`) so an abandoned transaction cannot hold the
+   instance, and logs any statement slower than 1 s so a runaway query is
+   visible before it becomes an outage. Cloud SQL for Postgres does not expose
+   `statement_timeout` as a database flag, so a single long statement is bounded
+   only by that idle guard. `prisma migrate deploy` runs inside that budget on
+   every deploy; a future migration that needs longer than a minute must raise
+   the timeout or be applied out of band.
 
 ## Known limitations (deliberate, not accidental)
 

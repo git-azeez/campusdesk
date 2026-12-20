@@ -78,10 +78,9 @@ resource "google_sql_database_instance" "primary" {
       name  = "idle_in_transaction_session_timeout"
       value = "60000"
     }
-    database_flags {
-      name  = "statement_timeout"
-      value = "60000"
-    }
+    # No `statement_timeout` here: Cloud SQL for Postgres does not expose it as
+    # a database flag, and instance creation rejects it with invalidFlagName.
+    # The idle-in-transaction timeout above is the runaway-session guard.
   }
 
   lifecycle {
