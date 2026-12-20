@@ -54,7 +54,9 @@ resource "google_compute_instance" "app" {
     provisioning_model  = "STANDARD"
   }
 
-  resource_policies = [google_compute_resource_policy.backup.name]
+  # The API wants the policy URL, not its bare name; a name here fails instance
+  # creation with "The URL is malformed".
+  resource_policies = [google_compute_resource_policy.backup.self_link]
 
   tags = ["campusdesk-web", "campusdesk-ssh"]
 
