@@ -69,18 +69,24 @@ resource "google_compute_instance_group" "app" {
 # Probes Caddy on :443 with Host/SNI set to the domain, GET /health, which Caddy
 # proxies to the API. This makes the backend "unhealthy" if either Caddy or the
 # API dies — a TCP check would only see that Caddy's port is open.
-resource "google_compute_https_health_check" "app" {
+# REGIONAL health check, because NetLB backend services accept regional health
+# checks only ("NetLB supports regional health checks only"); the legacy
+# google_compute_https_health_check is always global.
+resource "google_compute_region_health_check" "app" {
   name    = "${local.name}-hc"
   project = var.project_id
+  region  = var.region
 
   check_interval_sec  = 10
   timeout_sec         = 5
   healthy_threshold   = 2
   unhealthy_threshold = 3
 
-  port         = 443
-  request_path = "/health"
-  host         = var.domain
+  https_health_check {
+    port         = 443
+    request_path = "/health"
+    host         = var.domain
+  }
 }
 
 resource "google_compute_region_backend_service" "nlb" {
@@ -90,7 +96,7 @@ resource "google_compute_region_backend_service" "nlb" {
 
   load_balancing_scheme = "EXTERNAL"
   protocol              = "UNSPECIFIED" # passthrough: forward raw TCP
-  health_checks         = [google_compute_https_health_check.app.id]
+  health_checks         = [google_compute_region_health_check.app.id]
 
   backend {
     group = google_compute_instance_group.app.id
