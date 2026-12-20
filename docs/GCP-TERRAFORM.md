@@ -292,15 +292,21 @@ applied a destructive migration, restore from backup (§6) instead.
 
 ## 6. Backups and restore
 
-There are three independent layers:
+There are two independent layers:
 
 1. **Cloud SQL automated backups** — nightly at 03:00 UTC, 30 retained, with
    point-in-time recovery from the transaction log (7 days).
 2. **Off-box `pg_dump`** — `/opt/campusdesk/backup.sh` at 03:15 UTC, uploaded to
    the backup bucket. This survives the *deletion of the Cloud SQL instance*,
    which layer 1 does not.
-3. **VM disk snapshots** — daily at 04:00 UTC, 7 retained. Covers uploads and
-   Caddy's TLS material, which Cloud SQL knows nothing about.
+
+The VM disk is deliberately **not** snapshotted. What lives on it — ticket
+attachment uploads and Caddy's TLS material — is the one thing not covered by
+the layers above: if the VM's disk is lost, attachments uploaded since the last
+deploy are gone with it (Caddy re-obtains certificates automatically on the next
+boot, so TLS material does not matter). To add daily snapshots back, re-add a
+`google_compute_resource_policy` with a `snapshot_schedule_policy` and attach it
+via `resource_policies` on the instance — snapshots are billed per GB stored.
 
 The dump is verified with `pg_restore --list` before upload and rejected if it
 holds fewer than 10 tables, so a truncated archive can never be mistaken for a

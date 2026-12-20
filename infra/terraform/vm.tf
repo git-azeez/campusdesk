@@ -53,10 +53,6 @@ resource "google_compute_instance" "app" {
     provisioning_model  = "STANDARD"
   }
 
-  # The API wants the policy URL, not its bare name; a name here fails instance
-  # creation with "The URL is malformed".
-  resource_policies = [google_compute_resource_policy.backup.self_link]
-
   tags = ["campusdesk-web", "campusdesk-ssh"]
 
   metadata = {
@@ -83,31 +79,4 @@ resource "google_compute_instance" "app" {
     google_project_iam_member.vm,
     google_secret_manager_secret_version.app,
   ]
-}
-
-# The VM disk holds uploads and Caddy's TLS material. The database is backed up
-# by Cloud SQL itself, so this policy covers only what Cloud SQL does not.
-resource "google_compute_resource_policy" "backup" {
-  name    = "${local.name}-vm-snapshot"
-  project = var.project_id
-  region  = var.region
-
-  snapshot_schedule_policy {
-    schedule {
-      daily_schedule {
-        days_in_cycle = 1
-        start_time    = "04:00"
-      }
-    }
-
-    retention_policy {
-      # Snapshots are retained by this policy for 7 days and are not also kept
-      # indefinitely on the source disk.
-      max_retention_days = 7
-    }
-
-    snapshot_properties {
-      labels = var.labels
-    }
-  }
 }
