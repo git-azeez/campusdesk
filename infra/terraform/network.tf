@@ -141,8 +141,11 @@ resource "google_compute_firewall" "allow_https" {
 }
 
 # SSH only through the IAP TCP-forwarding range, and only from identities that
-# hold roles/iap.securedTunnelUser. No 0.0.0.0/0:22 anywhere.
+# hold roles/iap.securedTunnelUser. No 0.0.0.0/0:22 anywhere. Skipped entirely
+# when iap_ssh_enabled = false (org-gated projects): there is then no SSH path
+# at all and deployment is pull-based via instance metadata.
 resource "google_compute_firewall" "allow_ssh_iap" {
+  count   = var.iap_ssh_enabled ? 1 : 0
   name    = "${local.name}-allow-ssh-iap"
   project = var.project_id
   network = google_compute_network.vpc.id

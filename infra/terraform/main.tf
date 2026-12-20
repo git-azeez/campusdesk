@@ -13,6 +13,9 @@ provider "google-beta" {
 locals {
   name = "campusdesk-${var.environment}"
 
+  # raw.githubusercontent base the VM's deploy watcher fetches runtime files from.
+  repo_raw = replace(var.repo_url, "github.com", "raw.githubusercontent.com")
+
   # Roles each service account actually needs — deliberately no primitive roles.
   # A compromised VM should not be able to read another tenant's secrets or
   # reconfigure the database.
@@ -25,15 +28,16 @@ locals {
     "roles/storage.objectCreator",   # write nightly backups, nothing else
   ]
 
-  build_roles = [
+  build_roles = concat([
     "roles/cloudbuild.builds.builder",
     "roles/artifactregistry.writer",
-    "roles/compute.instanceAdmin.v1", # ssh to the VM to restart containers
-    "roles/compute.osAdminLogin",     # OS Login identity lands as root, so deploy.sh can drive docker
-    "roles/iap.securedTunnelUser",    # SSH reaches the VM through IAP; there is no public :22
+    "roles/compute.instanceAdmin.v1", # write the deploy-request metadata key; read the watcher's guest attributes
     "roles/iam.serviceAccountUser",
     "roles/secretmanager.secretAccessor",
-  ]
+    ], var.iap_ssh_enabled ? [
+    "roles/compute.osAdminLogin",  # OS Login identity lands as root, so deploy.sh can drive docker over SSH
+    "roles/iap.securedTunnelUser", # SSH reaches the VM through IAP; there is no public :22
+  ] : [])
 }
 
 # --- APIs ---------------------------------------------------------------------
@@ -115,7 +119,7 @@ resource "google_project_iam_member" "oslogin" {
 }
 
 resource "google_project_iam_member" "iap_ssh" {
-  for_each = toset(var.deployer_members)
+  for_each = var.iap_ssh_enabled ? toset(var.deployer_members) : toset([])
 
   project    = var.project_id
   role       = "roles/iap.securedTunnelUser"

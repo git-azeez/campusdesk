@@ -24,6 +24,17 @@ deletion_protection   = true
 # Identities allowed to deploy and to SSH over IAP.
 deployer_members = ["user:you@example.com"]
 
+# Set to false if your organization gates roles/iap.securedTunnelUser (the grant
+# fails with "Role roles/iap.securedTunnelUser is not supported for this
+# resource" even though iap.googleapis.com is enabled). With false there is no
+# interactive SSH; deploys are pull-based — Cloud Build writes a deploy-request
+# metadata key and a watcher on the VM does the rollout.
+iap_ssh_enabled = true
+
+# Public GitHub repo the VM's deploy watcher fetches runtime files from, at the
+# commit being deployed.
+repo_url = "https://github.com/git-azeez/campusdesk"
+
 # Cloud Build v2 repository the triggers point at (docs/GCP-TERRAFORM.md §3),
 # e.g. "projects/<project>/locations/<region>/connections/<conn>/repositories/campusdesk".
 # Leave empty until the repository is connected in the console; the three

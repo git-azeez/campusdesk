@@ -5,7 +5,8 @@
 #
 #   gate      lint + typecheck + unit tests + database-backed e2e tests
 #   build     api and web images, in parallel
-#   deploy    copy the runtime files to the VM, pull, migrate, roll out
+#   deploy    write deploy-request to the VM metadata; the VM's watcher pulls
+#             the runtime files + images, migrates and rolls out (no SSH/IAP)
 #   verify    scripts/smoke.sh against the live production URL
 #
 # The gate stage must pass before anything is pushed, and verify must pass
@@ -175,18 +176,20 @@ steps:
   - id: push-api
     name: gcr.io/cloud-builders/docker
     waitFor: [build-api]
-    args: [push, --all-tags, ${_REGISTRY}/api]
+    args: ["push", "--all-tags", "${_REGISTRY}/api"]
 
   - id: push-web
     name: gcr.io/cloud-builders/docker
     waitFor: [build-web]
-    args: [push, --all-tags, ${_REGISTRY}/web]
+    args: ["push", "--all-tags", "${_REGISTRY}/web"]
 
   # --------------------------------------------------------------------------
-  # 6. deploy: ship the runtime files, then roll out on the VM.
-  #    SSH goes through IAP; there is no public port 22.
+  # 6. deploy: no SSH, no IAP. Write `deploy-request` to the VM's instance
+  #    metadata; the watcher on the VM (installed by startup.sh) fetches the
+  #    runtime files from the repo at this commit, pulls the images and rolls
+  #    out. Progress comes back via guest attributes, which the next step polls.
   # --------------------------------------------------------------------------
-  - id: ship-runtime-files
+  - id: trigger-deploy
     name: gcr.io/cloud-builders/gcloud
     waitFor: [push-api, push-web]
     entrypoint: bash
@@ -194,30 +197,41 @@ steps:
       - -c
       - |
         set -euo pipefail
-        VM="${_VM}"; ZONE="${_ZONE}"
-        ssh() { gcloud compute ssh "$$VM" --zone="$$ZONE" --project="${PROJECT_ID}" \
-                  --tunnel-through-iap --quiet --command="$$1"; }
-        scp() { gcloud compute scp "$$1" "$$VM:$$2" --zone="$$ZONE" --project="${PROJECT_ID}" \
-                  --tunnel-through-iap --quiet; }
+        gcloud compute instances add-metadata "${_VM}" \
+          --zone="${_ZONE}" --project="${PROJECT_ID}" \
+          --metadata="deploy-request=${COMMIT_SHA}:${_TAG}"
+        echo "deploy-request=${COMMIT_SHA}:${_TAG} written to ${_VM}"
 
-        ssh 'mkdir -p /opt/campusdesk/infra/caddy'
-        scp docker-compose.gcp.yml            /opt/campusdesk/docker-compose.gcp.yml
-        scp infra/caddy/Caddyfile             /opt/campusdesk/infra/caddy/Caddyfile
-        scp infra/terraform/files/deploy.sh   /opt/campusdesk/deploy.sh
-        scp infra/terraform/files/backup.sh   /opt/campusdesk/backup.sh
-        ssh 'chmod 700 /opt/campusdesk/deploy.sh /opt/campusdesk/backup.sh'
-
-  - id: deploy
+  - id: wait-for-vm
     name: gcr.io/cloud-builders/gcloud
-    waitFor: [ship-runtime-files]
+    waitFor: [trigger-deploy]
     entrypoint: bash
     args:
       - -c
       - |
         set -euo pipefail
-        gcloud compute ssh "${_VM}" --zone="${_ZONE}" --project="${PROJECT_ID}" \
-          --tunnel-through-iap --quiet \
-          --command="IMAGE_TAG=${_TAG} IMAGE_REGISTRY=${_REGISTRY} /opt/campusdesk/deploy.sh"
+        REQ="${COMMIT_SHA}:${_TAG}"
+        # The watcher polls every 15s, then pulls + migrates + rolls out; 15
+        # minutes covers a cold VM. Guest attributes need no IAM on the VM side.
+        for i in $(seq 1 60); do
+          OUT=$$(gcloud compute instances get-guest-attributes "${_VM}" \
+                 --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                 --namespace=campusdesk --format="value(name,value)" 2>/dev/null || true)
+          if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
+            echo "VM deployed $$REQ after ~$$((i * 15))s"
+            exit 0
+          fi
+          if echo "$$OUT" | grep -q "^deploy-error[[:space:]]*$$REQ"; then
+            echo "VM reported a deploy failure:" >&2
+            echo "$$OUT" >&2
+            echo "debug: serial console output — gcloud compute instances get-serial-port-output ${_VM} --zone=${_ZONE} --project=${PROJECT_ID}" >&2
+            exit 1
+          fi
+          echo "waiting for the VM to deploy $$REQ ($$((i * 15))s elapsed)"
+          sleep 15
+        done
+        echo "VM did not report a deploy of $$REQ within 900s" >&2
+        exit 1
 
   # --------------------------------------------------------------------------
   # 7. verify against the live site. A deploy that breaks the product is a
@@ -225,7 +239,7 @@ steps:
   # --------------------------------------------------------------------------
   - id: smoke
     name: gcr.io/cloud-builders/gcloud
-    waitFor: [deploy]
+    waitFor: [wait-for-vm]
     entrypoint: bash
     args:
       - -c

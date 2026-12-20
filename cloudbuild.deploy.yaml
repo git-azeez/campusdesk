@@ -6,14 +6,20 @@
 # verified. Run it manually with the tag to deploy:
 #
 #   gcloud builds submit --config=cloudbuild.deploy.yaml \
-#     --substitutions=_DEPLOY_TAG=abc1234,_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu \
+#     --substitutions=_DEPLOY_TAG=abc1234,_DEPLOY_REF=abc1234,_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu \
 #     --project=<project> .
 #
 # Tags are immutable in Artifact Registry, so a given _DEPLOY_TAG always refers
-# to exactly the bytes that were tested when it was pushed.
+# to exactly the bytes that were tested when it was pushed. _DEPLOY_REF is the
+# git ref the VM's watcher fetches the runtime files (compose, Caddyfile,
+# deploy.sh) from — set it to the same commit as the tag for a true rollback;
+# it defaults to main.
+#
+# No SSH/IAP anywhere: the deploy is written to the VM's instance metadata and
+# the watcher on the VM does the rest, reporting via guest attributes.
 # ============================================================================
 
-timeout: 900s
+timeout: 1800s
 
 options:
   logging: CLOUD_LOGGING_ONLY
@@ -25,6 +31,7 @@ substitutions:
   _VM: campusdesk-prod-vm
   _DOMAIN: campusdesk.eu
   _DEPLOY_TAG: latest
+  _DEPLOY_REF: main
   _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
 
 steps:
@@ -50,7 +57,7 @@ steps:
         done
         echo "tag ${_DEPLOY_TAG} present for api and web"
 
-  - id: ship-runtime-files
+  - id: trigger-deploy
     name: gcr.io/cloud-builders/gcloud
     waitFor: [assert-tag-exists]
     entrypoint: bash
@@ -58,33 +65,42 @@ steps:
       - -c
       - |
         set -euo pipefail
-        ssh() { gcloud compute ssh "${_VM}" --zone="${_ZONE}" --project="${PROJECT_ID}" \
-                  --tunnel-through-iap --quiet --command="$$1"; }
-        scp() { gcloud compute scp "$$1" "${_VM}:$$2" --zone="${_ZONE}" --project="${PROJECT_ID}" \
-                  --tunnel-through-iap --quiet; }
+        gcloud compute instances add-metadata "${_VM}" \
+          --zone="${_ZONE}" --project="${PROJECT_ID}" \
+          --metadata="deploy-request=${_DEPLOY_REF}:${_DEPLOY_TAG}"
+        echo "deploy-request=${_DEPLOY_REF}:${_DEPLOY_TAG} written to ${_VM}"
 
-        ssh 'mkdir -p /opt/campusdesk/infra/caddy'
-        scp docker-compose.gcp.yml            /opt/campusdesk/docker-compose.gcp.yml
-        scp infra/caddy/Caddyfile             /opt/campusdesk/infra/caddy/Caddyfile
-        scp infra/terraform/files/deploy.sh   /opt/campusdesk/deploy.sh
-        scp infra/terraform/files/backup.sh   /opt/campusdesk/backup.sh
-        ssh 'chmod 700 /opt/campusdesk/deploy.sh /opt/campusdesk/backup.sh'
-
-  - id: deploy
+  - id: wait-for-vm
     name: gcr.io/cloud-builders/gcloud
-    waitFor: [ship-runtime-files]
+    waitFor: [trigger-deploy]
     entrypoint: bash
     args:
       - -c
       - |
         set -euo pipefail
-        gcloud compute ssh "${_VM}" --zone="${_ZONE}" --project="${PROJECT_ID}" \
-          --tunnel-through-iap --quiet \
-          --command="IMAGE_TAG=${_DEPLOY_TAG} IMAGE_REGISTRY=${_REGISTRY} /opt/campusdesk/deploy.sh"
+        REQ="${_DEPLOY_REF}:${_DEPLOY_TAG}"
+        for i in $(seq 1 60); do
+          OUT=$$(gcloud compute instances get-guest-attributes "${_VM}" \
+                 --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                 --namespace=campusdesk --format="value(name,value)" 2>/dev/null || true)
+          if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
+            echo "VM deployed $$REQ after ~$$((i * 15))s"
+            exit 0
+          fi
+          if echo "$$OUT" | grep -q "^deploy-error[[:space:]]*$$REQ"; then
+            echo "VM reported a deploy failure:" >&2
+            echo "$$OUT" >&2
+            exit 1
+          fi
+          echo "waiting for the VM to deploy $$REQ ($$((i * 15))s elapsed)"
+          sleep 15
+        done
+        echo "VM did not report a deploy of $$REQ within 900s" >&2
+        exit 1
 
   - id: smoke
     name: gcr.io/cloud-builders/gcloud
-    waitFor: [deploy]
+    waitFor: [wait-for-vm]
     entrypoint: bash
     args:
       - -c

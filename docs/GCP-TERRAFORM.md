@@ -196,10 +196,13 @@ gcloud builds submit --config=cloudbuild.yaml \
 ```
 
 That one run does the whole thing: gate (lint, typecheck, unit, database-backed
-e2e) → build both images → push with an immutable tag → copy the runtime files to
-the VM over IAP → `prisma migrate deploy` → roll out → smoke the live URL. It
-takes roughly 10–15 minutes. After that, every push to `main` repeats it
-automatically.
+e2e) → build both images → push with an immutable tag → write `deploy-request`
+to the VM's instance metadata → the VM's watcher fetches the runtime files from
+the repo at that commit, pulls the images, runs `prisma migrate deploy` and
+rolls out → the build waits for the VM's guest-attribute confirmation → smoke
+the live URL. There is no SSH and no IAP in the deploy path — the VM only ever
+makes outbound calls. It takes roughly 10–15 minutes. After that, every push to
+`main` repeats it automatically.
 
 Do **not** use `terraform output deploy_command` for this first run — that is the
 rollback path, and it asserts the tag already exists, which it does not yet.
@@ -252,17 +255,26 @@ install ─┬─ typecheck-web ─┐
          ├─ lint            │
          ├─ unit-api        ├──► build-api ──► push-api ─┐
          ├─ unit-web        │    build-web ──► push-web ─┤
-         └─ e2e-api ────────┘                             ├─► ship-files ─► deploy ─► smoke
+         └─ e2e-api ────────┘                             ├─► trigger-deploy ─► wait-for-vm ─► smoke
 db-up (throwaway Postgres 16) ─┘
 ```
 
-Two properties worth knowing:
+Three properties worth knowing:
 
 - **The e2e suite runs against a real Postgres 16** started as a throwaway
   container on the build network, with migrations applied first. It is not
   mocked. This is the suite that caught the tenant-provisioning bug where a
   newly signed-up institution had no categories and therefore could not raise a
   single ticket.
+- **The deploy is pull-based.** `trigger-deploy` only writes
+  `deploy-request=<commit-sha>:<image-tag>` to the VM's instance metadata. A
+  systemd watcher on the VM (`campusdesk-deploy-watcher`, installed by the
+  startup script) notices, fetches the runtime files from the public repo at
+  that commit, pulls the images, migrates and rolls out, then publishes
+  `deployed-request` / `deploy-error` as guest attributes. `wait-for-vm` polls
+  those attributes, so a failed rollout is a red build — and nothing ever
+  connects *into* the VM. This is what makes the pipeline work in projects where
+  the org gates `roles/iap.securedTunnelUser` (`iap_ssh_enabled = false`).
 - **The build fails if the deployed site fails.** The last step runs
   `scripts/smoke.sh` (47 live HTTP assertions) against `https://campusdesk.eu`.
   A deploy that breaks the product is reported as a red build, not a green one.
@@ -275,7 +287,7 @@ gcloud artifacts docker tags list us-west1-docker.pkg.dev/$PROJECT_ID/campusdesk
 
 # Deploy a specific commit's images, no rebuild
 gcloud builds submit --config=cloudbuild.deploy.yaml \
-  --substitutions=_DEPLOY_TAG=<sha>,_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu,_REGION=us-west1 \
+  --substitutions=_DEPLOY_TAG=<sha>,_DEPLOY_REF=<sha>,_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu,_REGION=us-west1 \
   --project=$PROJECT_ID .
 ```
 
@@ -356,7 +368,8 @@ What the Terraform actually enforces, not what is intended:
 | No public database | Cloud SQL has **no public IP**; `ipv4_enabled = false`, reachable only from the peered VPC |
 | No public IP on the VM | The only external IP is held by the passthrough NLB; the VM has no `access_config` at all, which also satisfies the org policy `constraints/compute.vmExternalIpAccess` |
 | Encrypted in transit | `ssl_mode = "ENCRYPTED_ONLY"` on the instance |
-| No public SSH | Firewall allows `:22` only from `35.235.240.0/20` (IAP) and only for identities holding `roles/iap.securedTunnelUser` |
+| No public SSH | With `iap_ssh_enabled = true`: firewall allows `:22` only from `35.235.240.0/20` (IAP) and only for identities holding `roles/iap.securedTunnelUser`. With `false` (org-gated projects): the rule is not created at all — there is no interactive access, only the serial console |
+| Deploy path is outbound-only | Cloud Build writes instance metadata; the VM's watcher pulls files (GitHub, TLS) and images (Artifact Registry) and reports via guest attributes. Nothing connects into the VM |
 | Key-based, auditable SSH | OS Login (`enable-oslogin = TRUE`); no project-wide SSH keys |
 | sshd hardened | `PasswordAuthentication no`, `PermitRootLogin no`, `MaxAuthTries 3`, no forwarding |
 | App ports unreachable | Priority-900 **DENY** on 3000/4000/5432 from `0.0.0.0/0`, so the only public path is NLB → Caddy on 80/443 |
@@ -388,11 +401,12 @@ Deliberately **not** done, so the gap is visible rather than assumed:
 |---|---|---|
 | `Repository mapping does not exist` on a trigger | The repository is not connected, so the trigger has no v2 repository to point at | Connect the repository and set `github_repository_id` (§3), then re-apply |
 | `Error 400 … invalidFlagName` on the SQL instance | A `database_flags` entry is not in the Cloud SQL Postgres flags list — `statement_timeout`, for example, is not a Cloud SQL flag | Check the flag against the Cloud SQL flags page, then remove or replace it |
-| `Role roles/iap.securedTunnelUser is not supported for this resource` | `iap.googleapis.com` is not enabled in the project, so its roles cannot be granted | `gcloud services enable iap.googleapis.com --project=<project_id>`, or confirm your checkout has the `google_project_service` block in `main.tf`; re-apply. If the API is enabled and the grant still fails, the organization is gating the role — only an org admin can clear that |
+| `Role roles/iap.securedTunnelUser is not supported for this resource` | Either `iap.googleapis.com` is not enabled, or the organization gates the role (confirmed when the API shows enabled in state and the grant still 400s) | First: `gcloud services enable iap.googleapis.com --project=<project_id>` and re-apply. If it still fails, set `iap_ssh_enabled = false` in `terraform.tfvars` and re-apply — the stack then runs fully without IAP: no SSH at all, deploys are pull-based via the VM watcher |
+| `wait-for-vm` times out or reports a deploy failure | The watcher on the VM could not fetch files, pull images or roll out | `gcloud compute instances get-guest-attributes <vm> --zone=<zone> --namespace=campusdesk --project=<project>` shows the watcher's last state, including the failure note; the full log lives at `/var/log/campusdesk-deploy.log` on the VM; the watcher retries a failed request every 5 minutes |
+| VM boots but no containers | `.env` not rendered or no deploy-request yet | The startup script re-renders `.env` on every boot: `gcloud compute instances reset <vm>`; check the watcher with the guest-attributes command above |
 | `Constraint constraints/compute.vmExternalIpAccess violated` | An org policy forbids external IPs on VMs. This Terraform stack no longer triggers it — the VM has no `access_config` and the NLB holds the public IP — so if you see it you are running the path-B scripts in `infra/gcp/`, which attach an external IP directly to the VM | Use this Terraform path, or have the org admin exempt the project; allow-listing a single instance: `gcloud org-policies allow compute.vmExternalIpAccess projects/<project_id>/zones/<zone>/instances/<vm-name> --project=<project_id>` |
 | Cloud SQL creation hangs ~10 min | Private services access allocation | Normal on first apply in a project |
-| VM boots but no containers | `.env` not rendered | `sudo /opt/campusdesk/render-env.sh` on the VM |
 | API unhealthy, `ECONNREFUSED` on 5432 | VM not in the VPC, or SQL instance still provisioning | Check `terraform output cloudsql_private_ip` and `nc -vz <ip> 5432` from the VM |
-| Build green but site down | Smoke step ran before Caddy had a certificate | The smoke step waits up to 120s; if it still fails, check `docker logs campusdesk-proxy` |
+| Build green but site down | Smoke step ran before Caddy had a certificate | The smoke step waits up to 120s; if it still fails, check DNS points at the LB IP (`dig +short campusdesk.eu`) and probe TLS with `curl -vk https://campusdesk.eu`; `docker logs campusdesk-proxy` needs SSH, which does not exist when `iap_ssh_enabled = false` |
 | `deploy.sh` fails on `prisma migrate deploy` | A migration is not forward-compatible | Fix forward, or restore (§6). Never run `migrate reset` against production |
 | Registry storage bill creeps up | Untagged images | The `delete-untagged` cleanup policy handles it; tagged images are kept forever by design |

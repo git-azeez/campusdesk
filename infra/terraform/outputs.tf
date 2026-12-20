@@ -17,8 +17,12 @@ output "vm_public_ip" {
 }
 
 output "vm_ssh" {
-  description = "SSH over IAP — no public :22 is open."
-  value       = "gcloud compute ssh ${google_compute_instance.app.name} --zone=${var.zone} --project=${var.project_id} --tunnel-through-iap"
+  description = "How to reach the VM. SSH over IAP when enabled; otherwise there is no interactive access and deploys are pull-based."
+  value = var.iap_ssh_enabled ? (
+    "gcloud compute ssh ${google_compute_instance.app.name} --zone=${var.zone} --project=${var.project_id} --tunnel-through-iap"
+    ) : (
+    "SSH unavailable: iap_ssh_enabled = false (the org gates roles/iap.securedTunnelUser). Deploy with: gcloud compute instances add-metadata ${google_compute_instance.app.name} --zone=${var.zone} --project=${var.project_id} --metadata=deploy-request=<git-ref>:<image-tag>; the VM watcher does the rest. Emergency access: serial console from the Cloud Console VM page."
+  )
 }
 
 output "cloudsql_connection_name" {

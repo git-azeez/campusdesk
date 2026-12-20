@@ -104,10 +104,10 @@ output "trigger_deploy_main" {
 }
 
 output "trigger_rollback" {
-  description = "Manual rollback command."
+  description = "Manual rollback command. _DEPLOY_REF is the git ref the VM fetches runtime files from — set it to the same commit as the tag for a true rollback."
   value       = <<-EOT
     gcloud builds submit --config=cloudbuild.deploy.yaml \
-      --substitutions=_DEPLOY_TAG=<sha>,_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_DOMAIN=${var.domain},_REGION=${var.region} \
+      --substitutions=_DEPLOY_TAG=<sha>,_DEPLOY_REF=<sha>,_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_DOMAIN=${var.domain},_REGION=${var.region} \
       --project=${var.project_id} .
   EOT
 }

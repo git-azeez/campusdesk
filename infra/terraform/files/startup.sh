@@ -90,8 +90,10 @@ fi
 
 # --- 5. application layout ----------------------------------------------------
 # No host directory for uploads: docker-compose.gcp.yml mounts them as the `uploads`
-# named volume, which lives under /var/lib/docker on the boot disk and is therefore
-# already covered by the daily snapshot policy in vm.tf.
+# named volume, which lives under /var/lib/docker on the boot disk. Nothing backs
+# that volume up (the snapshot schedule was dropped): if this disk is ever lost,
+# attachments uploaded since the last deploy are lost with it. See
+# docs/GCP-TERRAFORM.md §6.
 mkdir -p /var/backups/campusdesk
 chmod 750 "$APP_DIR"
 
@@ -154,11 +156,12 @@ chmod 700 "$APP_DIR/render-env.sh"
 # Cloud SQL takes its own automated backups with PITR. This adds an off-box
 # pg_dump so a catastrophic instance deletion still leaves a portable archive.
 #
-# backup.sh is not written by this script: it is shipped by the `ship-runtime-files`
-# stage of cloudbuild.yaml over IAP SSH. Until the first pipeline run the file is
-# absent, and there is nothing to dump anyway — the database stays empty until
-# that same run executes `prisma migrate deploy`. The `-x` guard keeps those
-# nights out of the log instead of recording a spurious failure.
+# backup.sh is not written by this script: the deploy watcher in section 9
+# fetches it from the repository at the commit being deployed. Until the first
+# pipeline run the file is absent, and there is nothing to dump anyway — the
+# database stays empty until that same run executes `prisma migrate deploy`.
+# The `-x` guard keeps those nights out of the log instead of recording a
+# spurious failure.
 cat > /etc/cron.d/campusdesk-backup <<CRONEOF
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -181,13 +184,107 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CRONEOF
 chmod 644 /etc/cron.d/campusdesk-prune
 
+# --- 9. deploy watcher --------------------------------------------------------
+# Deployment is pull-based: Cloud Build writes the instance-metadata key
+# `deploy-request` ("<git-ref>:<image-tag>"); this watcher notices, fetches the
+# runtime files for that ref from the public repository, pulls the images and
+# rolls them out. This is the ONLY deploy path when iap_ssh_enabled = false —
+# org-gated projects cannot grant roles/iap.securedTunnelUser, so no SSH exists.
+# The VM never accepts an inbound connection to deploy; everything is outbound.
+#
+# Progress is published as guest attributes (campusdesk/deployed-request and
+# campusdesk/deploy-error), which the VM can write without any IAM role and
+# Cloud Build reads back to decide green/red.
+cat > "$APP_DIR/deploy-watcher.sh" <<'WATCHEOF'
+#!/usr/bin/env bash
+set -uo pipefail
+APP_DIR=/opt/campusdesk
+REPO_RAW="${repo_raw}"
+MD="http://metadata.google.internal/computeMetadata/v1/instance"
+HDR="Metadata-Flavor: Google"
+LOG=/var/log/campusdesk-deploy.log
+
+guest_set() {
+  curl -sf -X PUT -H "$HDR" --data "$2" \
+    "$MD/guest-attributes/campusdesk/$1" >/dev/null || true
+}
+
+deploy_request() {
+  local req="$1" ref tag base
+  ref="$${req%%:*}"
+  tag="$${req#*:}"
+  base="$REPO_RAW/$ref"
+  echo "==> fetching runtime files at $ref"
+  mkdir -p "$APP_DIR/infra/caddy"
+  curl -fsSL "$base/docker-compose.gcp.yml"          -o "$APP_DIR/docker-compose.gcp.yml.new"
+  curl -fsSL "$base/infra/caddy/Caddyfile"           -o "$APP_DIR/infra/caddy/Caddyfile.new"
+  curl -fsSL "$base/infra/terraform/files/deploy.sh" -o "$APP_DIR/deploy.sh.new"
+  curl -fsSL "$base/infra/terraform/files/backup.sh" -o "$APP_DIR/backup.sh.new"
+  mv "$APP_DIR/docker-compose.gcp.yml.new" "$APP_DIR/docker-compose.gcp.yml"
+  mv "$APP_DIR/infra/caddy/Caddyfile.new"  "$APP_DIR/infra/caddy/Caddyfile"
+  mv "$APP_DIR/deploy.sh.new"              "$APP_DIR/deploy.sh"
+  mv "$APP_DIR/backup.sh.new"              "$APP_DIR/backup.sh"
+  chmod 700 "$APP_DIR/deploy.sh" "$APP_DIR/backup.sh"
+  echo "==> deploying image tag $tag"
+  IMAGE_TAG="$tag" "$APP_DIR/deploy.sh"
+}
+
+FAILED=""
+NEXT_RETRY=0
+while true; do
+  REQ=$(curl -sf -H "$HDR" "$MD/attributes/deploy-request" || true)
+  DONE=$(cat "$APP_DIR/.deployed-request" 2>/dev/null || true)
+  if [[ -n "$REQ" && "$REQ" != "$DONE" ]]; then
+    NOW=$(date +%s)
+    if [[ "$REQ" != "$FAILED" || "$NOW" -ge "$NEXT_RETRY" ]]; then
+      echo "=== deploy-request $REQ $(date -u +%FT%TZ) ===" >> "$LOG"
+      if deploy_request "$REQ" >> "$LOG" 2>&1; then
+        echo "$REQ" > "$APP_DIR/.deployed-request"
+        FAILED=""
+        guest_set deployed-request "$REQ"
+        guest_set deploy-error "none"
+        echo "=== deployed $REQ ===" >> "$LOG"
+      else
+        rc=$?
+        FAILED="$REQ"
+        NEXT_RETRY=$(( $(date +%s) + 300 ))
+        guest_set deploy-error "$REQ (exit $rc) — see $LOG"
+        echo "=== FAILED $REQ (exit $rc), retry in 300s ===" >> "$LOG"
+      fi
+    fi
+  fi
+  sleep 15
+done
+WATCHEOF
+chmod 700 "$APP_DIR/deploy-watcher.sh"
+
+cat > /etc/systemd/system/campusdesk-deploy-watcher.service <<UNITEOF
+[Unit]
+Description=CampusDesk metadata-pull deploy watcher
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/bash $APP_DIR/deploy-watcher.sh
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+chmod 644 /etc/systemd/system/campusdesk-deploy-watcher.service
+systemctl daemon-reload
+systemctl enable --now campusdesk-deploy-watcher.service
+
 touch "$SENTINEL"
 
-# --- 9. first deploy ----------------------------------------------------------
-# If Cloud Build has already pushed images, come up now rather than waiting for
-# the next pipeline run. Absent images this is a no-op: the pipeline deploys.
+# --- 10. first deploy ---------------------------------------------------------
+# If Cloud Build has already pushed images AND runtime files are on disk (from a
+# previous watcher deploy), come up now rather than waiting for the next
+# pipeline run. On a fresh VM deploy.sh does not exist yet and this is a no-op:
+# the watcher does the first deploy when Cloud Build writes deploy-request.
 if [[ -x "$APP_DIR/deploy.sh" ]]; then
-  "$APP_DIR/deploy.sh" || echo "first deploy deferred to Cloud Build"
+  "$APP_DIR/deploy.sh" || echo "first deploy deferred to the watcher"
 fi
 
 echo "=== campusdesk startup complete $(date -u +%FT%TZ) ==="

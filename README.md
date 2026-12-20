@@ -13,8 +13,10 @@ passthrough Network Load Balancer holds the only public IP and forwards TCP
 80/443 to it with client source IPs preserved. **Postgres runs in Cloud SQL**,
 reachable only over the VPC's private IP with `sslmode=require`. Caddy on the VM
 terminates TLS with Let's Encrypt certificates it obtains and renews itself.
-Cloud Build builds the images on every push to `main`, deploys them over IAP SSH
-and runs the smoke suite against the live URL.
+Cloud Build builds the images on every push to `main` and deploys by writing to
+the VM's instance metadata — a watcher on the VM pulls the files and images and
+rolls them out, so nothing ever connects into the VM — then runs the smoke suite
+against the live URL.
 
 That costs **roughly USD 50–60/month**: Cloud SQL (~$27, no free tier) plus the
 load balancer's forwarding rule (~$18) — the breakdown is in [Cost](#cost). A
@@ -307,8 +309,11 @@ no longer matching. The UAT counts were produced against a production build
   `Referrer-Policy`, `Permissions-Policy`, COOP.
 - Uploads: 10 MB cap, MIME allowlist, randomised filenames, streamed back only
   after a tenant + ownership check.
-- SSH via Identity-Aware Proxy; port 22 is never open to `0.0.0.0/0`. A DENY
-  rule blocks 3000/4000/5432 from outside even if a compose port is exposed.
+- SSH via Identity-Aware Proxy where the org allows it (`iap_ssh_enabled`);
+  port 22 is never open to `0.0.0.0/0`, and when IAP is gated there is no SSH
+  path at all — deploys are pull-based over the VM's own outbound connections.
+  A DENY rule blocks 3000/4000/5432 from outside even if a compose port is
+  exposed.
 - No secrets in git. `.env` and `.env.production` are gitignored; `deploy.sh`
   refuses to run if a secret still holds its template value.
 

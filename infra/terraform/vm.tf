@@ -70,6 +70,7 @@ resource "google_compute_instance" "app" {
       backup_bucket     = google_storage_bucket.backups.name
       instance_name     = google_sql_database_instance.primary.connection_name
       super_admin_email = "owner@${var.domain}"
+      repo_raw          = local.repo_raw
     })
   }
 
