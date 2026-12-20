@@ -374,7 +374,7 @@ What the Terraform actually enforces, not what is intended:
 | No public database | Cloud SQL has **no public IP**; `ipv4_enabled = false`, reachable only from the peered VPC |
 | No public IP on the VM | The only external IP is held by the passthrough NLB; the VM has no `access_config` at all, which also satisfies the org policy `constraints/compute.vmExternalIpAccess` |
 | Encrypted in transit | `ssl_mode = "ENCRYPTED_ONLY"` on the instance |
-| No public SSH | With `iap_ssh_enabled = true`: firewall allows `:22` only from `35.235.240.0/20` (IAP) and only for identities holding `roles/iap.securedTunnelUser`. With `false` (org-gated projects): the rule is not created at all — there is no interactive access, only the serial console |
+| No public SSH | With `iap_ssh_enabled = true`: firewall allows `:22` only from `35.235.240.0/20` (IAP) and only for identities holding `roles/iap.securedTunnelUser`. With `false` (org-gated projects): the rule is not created at all — there is no interactive access, only the serial console. Terraform sets `serial-port-enable=TRUE` in project-wide instance metadata so the interactive serial console works on every VM in the project; it authenticates through OS Login (`roles/compute.osLogin`) |
 | Deploy path is outbound-only | Cloud Build writes instance metadata; the VM's watcher pulls files (GitHub, TLS) and images (Artifact Registry) and reports via guest attributes. Nothing connects into the VM |
 | Key-based, auditable SSH | OS Login (`enable-oslogin = TRUE`); no project-wide SSH keys |
 | sshd hardened | `PasswordAuthentication no`, `PermitRootLogin no`, `MaxAuthTries 3`, no forwarding |

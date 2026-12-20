@@ -4,6 +4,15 @@ data "google_compute_image" "ubuntu" {
   project = "ubuntu-os-cloud"
 }
 
+# Interactive serial console for every VM in the project (the emergency access
+# path while iap_ssh_enabled = false). Auth comes from OS Login: a user needs
+# roles/compute.osLogin, which deployer_members already get.
+resource "google_compute_project_metadata_item" "serial_port_enable" {
+  project = var.project_id
+  key     = "serial-port-enable"
+  value   = "TRUE"
+}
+
 resource "google_compute_instance" "app" {
   name         = "${local.name}-vm"
   project      = var.project_id
