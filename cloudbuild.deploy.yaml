@@ -30,7 +30,7 @@ substitutions:
   _ZONE: us-west1-a
   _VM: campusdesk-prod-vm
   _DOMAIN: campusdesk.eu
-  _DEPLOY_TAG: latest
+  _DEPLOY_TAG: ""        # required: an immutable commit tag from the registry
   _DEPLOY_REF: main
   _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
 
@@ -44,6 +44,13 @@ steps:
       - -c
       - |
         set -euo pipefail
+        # There is no mutable `latest` in this registry — every deploy names an
+        # exact immutable tag, so refuse to run without one.
+        if [[ -z "${_DEPLOY_TAG}" || "${_DEPLOY_TAG}" == "latest" ]]; then
+          echo ":: _DEPLOY_TAG is required and must be an immutable commit tag" >&2
+          echo ":: list them: gcloud artifacts docker tags list ${_REGISTRY}/api --include-tags" >&2
+          exit 1
+        fi
         for image in api web; do
           if ! gcloud artifacts docker tags list "${_REGISTRY}/$$image" \
                  --include-tags --filter="tag=${_DEPLOY_TAG}" \

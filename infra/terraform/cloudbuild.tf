@@ -86,11 +86,13 @@ resource "google_cloudbuild_trigger" "deploy_tag" {
   filename = "cloudbuild.deploy.yaml"
 
   substitutions = {
-    _REGION     = var.region
-    _ZONE       = var.zone
-    _VM         = google_compute_instance.app.name
-    _DOMAIN     = var.domain
-    _DEPLOY_TAG = "latest"
+    _REGION = var.region
+    _ZONE   = var.zone
+    _VM     = google_compute_instance.app.name
+    _DOMAIN = var.domain
+    # Required at invocation: an immutable commit tag from the registry. There
+    # is no mutable `latest` to default to.
+    _DEPLOY_TAG = ""
   }
 
   service_account = google_service_account.build.id

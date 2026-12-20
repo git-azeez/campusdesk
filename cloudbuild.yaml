@@ -30,8 +30,9 @@ substitutions:
   _VM: campusdesk-prod-vm
   _DOMAIN: campusdesk.eu
   _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
-  # Tag every image with the commit SHA. `latest` is also pushed so deploy.sh has
-  # a stable default, but the SHA is what gets recorded and rolled back to.
+  # Tag every image with the commit SHA. The registry enforces tag immutability,
+  # so the tag is the deploy identity and the rollback target — there is no
+  # mutable `latest`.
   # SHORT_SHA and COMMIT_SHA are only populated for builds triggered from a
   # connected repository; on a manual `gcloud builds submit` they are empty, so
   # both are passed in explicitly via --substitutions (see the deploy commands in
@@ -39,12 +40,12 @@ substitutions:
   _TAG: ${SHORT_SHA}
   _COMMIT_SHA: ${COMMIT_SHA}
 
-# Images built by this pipeline, recorded on the build for provenance.
+# Images built by this pipeline, recorded on the build for provenance. The
+# registry enforces tag immutability, so there is deliberately no mutable
+# `latest`: every deploy names an exact commit tag.
 images:
   - ${_REGISTRY}/api:${_TAG}
   - ${_REGISTRY}/web:${_TAG}
-  - ${_REGISTRY}/api:latest
-  - ${_REGISTRY}/web:latest
 
 steps:
   # --------------------------------------------------------------------------
@@ -172,7 +173,9 @@ steps:
         npm run test:e2e
 
   # --------------------------------------------------------------------------
-  # 5. build and push images — parallel, cached
+  # 5. build and push images — parallel, cached. Only the immutable commit tag
+  #    is pushed. `latest` exists in the registry frozen at an early build and
+  #    serves purely as a cache anchor; it is never deployed.
   # --------------------------------------------------------------------------
   - id: build-api
     name: gcr.io/cloud-builders/docker
@@ -180,7 +183,6 @@ steps:
     args:
       - build
       - --tag=${_REGISTRY}/api:${_TAG}
-      - --tag=${_REGISTRY}/api:latest
       - --cache-from=${_REGISTRY}/api:latest
       - --build-arg=BUILDKIT_INLINE_CACHE=1
       - ./apps/api
@@ -191,7 +193,6 @@ steps:
     args:
       - build
       - --tag=${_REGISTRY}/web:${_TAG}
-      - --tag=${_REGISTRY}/web:latest
       - --cache-from=${_REGISTRY}/web:latest
       - --build-arg=BUILDKIT_INLINE_CACHE=1
       # NEXT_PUBLIC_* is inlined into the client bundle at build time, so the
@@ -202,12 +203,12 @@ steps:
   - id: push-api
     name: gcr.io/cloud-builders/docker
     waitFor: [build-api]
-    args: ["push", "--all-tags", "${_REGISTRY}/api"]
+    args: ["push", "${_REGISTRY}/api:${_TAG}"]
 
   - id: push-web
     name: gcr.io/cloud-builders/docker
     waitFor: [build-web]
-    args: ["push", "--all-tags", "${_REGISTRY}/web"]
+    args: ["push", "${_REGISTRY}/web:${_TAG}"]
 
   # --------------------------------------------------------------------------
   # 6. deploy: no SSH, no IAP. Write `deploy-request` to the VM's instance

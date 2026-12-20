@@ -18,7 +18,10 @@ cd "$APP_DIR"
 # shellcheck disable=SC1091
 set -a; . ./.env; set +a
 
-IMAGE_TAG="${IMAGE_TAG:-latest}"
+# No mutable `latest` exists — the registry enforces tag immutability, so the
+# tag must come from the watcher (IMAGE_TAG=<sha> deploy.sh) or from .env,
+# which the watcher keeps pinned to the last successfully deployed tag.
+IMAGE_TAG="${IMAGE_TAG:?IMAGE_TAG must be set to an immutable commit tag (in .env or the environment)}"
 export IMAGE_TAG
 
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.gcp.yml}"

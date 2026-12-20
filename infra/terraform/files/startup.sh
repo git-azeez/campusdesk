@@ -240,6 +240,15 @@ while true; do
       echo "=== deploy-request $REQ $(date -u +%FT%TZ) ===" >> "$LOG"
       if deploy_request "$REQ" >> "$LOG" 2>&1; then
         echo "$REQ" > "$APP_DIR/.deployed-request"
+        # Pin .env at the deployed tag so a reboot re-deploys the same version
+        # (startup section 10 runs deploy.sh, which now requires IMAGE_TAG).
+        TAG_PART="$${REQ#*:}"
+        if [[ -f "$APP_DIR/.env" ]]; then
+          grep -v '^IMAGE_TAG=' "$APP_DIR/.env" > "$APP_DIR/.env.tmp" || true
+          echo "IMAGE_TAG=$TAG_PART" >> "$APP_DIR/.env.tmp"
+          mv "$APP_DIR/.env.tmp" "$APP_DIR/.env"
+          chmod 600 "$APP_DIR/.env"
+        fi
         FAILED=""
         guest_set deployed-request "$REQ"
         guest_set deploy-error "none"

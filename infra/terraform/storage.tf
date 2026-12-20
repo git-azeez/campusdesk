@@ -58,7 +58,9 @@ resource "google_artifact_registry_repository" "images" {
   format        = "DOCKER"
   description   = "CampusDesk container images"
 
-  # Immutable tags: a rebuilt :latest cannot silently replace a deployed digest.
+  # Immutable tags: a tag can never silently move to a different digest, so what
+  # was tested is exactly what gets deployed and rolled back to. The pipeline
+  # pushes only commit tags — there is deliberately no mutable `latest`.
   docker_config {
     immutable_tags = true
   }
