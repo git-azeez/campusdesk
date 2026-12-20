@@ -100,6 +100,9 @@ resource "google_compute_region_backend_service" "nlb" {
 
   backend {
     group = google_compute_instance_group.app.id
+    # NetLB requires CONNECTION balancing; the UTILIZATION default is only
+    # valid for proxy load balancers and the API rejects it here.
+    balancing_mode = "CONNECTION"
   }
 }
 
