@@ -8,17 +8,20 @@ Administrators publish announcements, maintain a self-service knowledge base and
 read reporting. One deployment serves many institutions, each isolated by tenant.
 
 **Production topology.** The web and API tiers run on a **single GCP `e2-micro`
-VM** in the Always Free tier; **Postgres runs in Cloud SQL**, reachable only over
-the VPC's private IP with `sslmode=require`. Caddy on the VM terminates TLS with
-Let's Encrypt certificates it obtains and renews itself. Cloud Build builds the
-images on every push to `main`, deploys them over IAP SSH and runs the smoke
-suite against the live URL.
+VM** in the Always Free tier. The VM has **no external IP** — a regional
+passthrough Network Load Balancer holds the only public IP and forwards TCP
+80/443 to it with client source IPs preserved. **Postgres runs in Cloud SQL**,
+reachable only over the VPC's private IP with `sslmode=require`. Caddy on the VM
+terminates TLS with Let's Encrypt certificates it obtains and renews itself.
+Cloud Build builds the images on every push to `main`, deploys them over IAP SSH
+and runs the smoke suite against the live URL.
 
-That costs **roughly USD 30–40/month**, almost entirely Cloud SQL, which has no
-free tier — the breakdown is in [Cost](#cost). A second topology that runs
-Postgres in a container on the same VM is **$0/month** and is documented as
-[path B](docs/DEPLOYMENT.md); it is the fallback, not the default, because you
-then own replication, patching and recovery yourself.
+That costs **roughly USD 50–60/month**: Cloud SQL (~$27, no free tier) plus the
+load balancer's forwarding rule (~$18) — the breakdown is in [Cost](#cost). A
+second topology that runs Postgres in a container on the same VM is
+**$0/month** and is documented as [path B](docs/DEPLOYMENT.md); it is the
+fallback, not the default, because you then own replication, patching and
+recovery yourself.
 
 ---
 
@@ -26,7 +29,7 @@ then own replication, patching and recovery yourself.
 
 | Layer     | Choice                                     | Why                                                        |
 | --------- | ------------------------------------------ | ---------------------------------------------------------- |
-| Edge      | Caddy 2                                    | Automatic Let's Encrypt TLS + HTTP/3, one static config file |
+| Edge      | Caddy 2                                    | Automatic Let's Encrypt TLS, one static config file        |
 | Frontend  | Next.js 14 (App Router, standalone output) | SSR marketing pages for SEO, SPA-grade portal behind `/app` |
 | API       | NestJS 10                                  | Typed, modular, testable; familiar to any Node team         |
 | Data      | PostgreSQL 16 + Prisma 5                   | Relational integrity for tickets/SLAs; migrations in git    |
@@ -182,9 +185,10 @@ What runs where:
 | Tier | Host | Notes |
 | ---- | ---- | ----- |
 | Postgres 16 | **Cloud SQL** | `db-g1-small`, private IP only, no public address, PITR backups 03:00 |
+| Ingress | **Passthrough NLB** | the only public IP; TCP 80/443 → VM, client IPs preserved |
 | NestJS API | **VM**, container | `127.0.0.1:4000`, capped at 320 MB |
 | Next.js web | **VM**, container | `127.0.0.1:3000`, capped at 280 MB |
-| Caddy edge | **VM**, container | the only container reachable from the internet, capped at 96 MB |
+| Caddy edge | **VM**, container | the only container the NLB forwards to, capped at 96 MB |
 
 Everything as code. `terraform apply` creates the VPC, the private service
 access range Cloud SQL peers into, the Shielded VM, Secret Manager entries, the
@@ -215,9 +219,10 @@ running. Point DNS at the VM first, then submit the pipeline once by hand —
 in. DNS has to come first because the pipeline's last stage smokes the live
 domain and would report red otherwise (`docs/GCP-TERRAFORM.md` §3).
 
-**This path costs roughly USD 30–40/month**, almost entirely Cloud SQL
-(`db-g1-small`, which has no free tier). The breakdown, and how to reduce it, is
-in [docs/GCP-TERRAFORM.md §1](docs/GCP-TERRAFORM.md#1-what-this-costs).
+**This path costs roughly USD 50–60/month**: Cloud SQL (`db-g1-small`, which has
+no free tier) plus the load balancer forwarding rule (the VM itself has no
+external IP, which the org policy forbids). The breakdown, and how to reduce it,
+is in [docs/GCP-TERRAFORM.md §1](docs/GCP-TERRAFORM.md#1-what-this-costs).
 
 Pipelines:
 
@@ -315,7 +320,8 @@ Path A, the topology this project deploys:
 | -------------------------------------------- | --------- |
 | e2-micro (2 shared vCPU, 1 GB) us-west1-a    | $0 (Always Free, 1 per project) |
 | 30 GB pd-standard boot disk                  | $0 (Always Free allowance)      |
-| External IP attached to a running VM         | $0        |
+| Static external IP on the NLB                | $0 while the forwarding rule runs (its hourly fee below covers it) |
+| Passthrough NLB — one forwarding rule, TCP 80–443 | ~$18/month ($0.025/hr; the VM has no external IP, org policy forbids one) |
 | Egress to browsers                           | $0 (Always Free 1 GB/mo; typical traffic for a university portal is under this) |
 | Cloud SQL `db-g1-small` + 10 GB SSD          | ~$27/month |
 | Cloud SQL backups beyond the free allowance  | ~$0–1     |
@@ -323,7 +329,7 @@ Path A, the topology this project deploys:
 | Cloud Build beyond 200 min/day               | ~$0–3     |
 | Domain campusdesk.eu                         | already purchased |
 | TLS certificate                              | $0 (Let's Encrypt via Caddy) |
-| **Total — path A**                            | **~$30–40/month** |
+| **Total — path A**                            | **~$50–60/month** |
 
 Path B is the same stack with Postgres in a container on the VM instead of Cloud
 SQL, and with images built on the VM instead of in Cloud Build. Drop those four

@@ -43,12 +43,74 @@ resource "google_service_networking_connection" "private" {
   depends_on              = [google_project_service.required]
 }
 
-# --- public IP ----------------------------------------------------------------
+# --- public ingress: passthrough Network Load Balancer -------------------------
+# The org policy constraints/compute.vmExternalIpAccess forbids external IPs on
+# VMs, so the VM is internal-only and this regional external passthrough NLB
+# holds the sole public IP. Passthrough (not an HTTP(S) proxy LB) because:
+#   - client source IPs are preserved, so the API's rate limiting stays correct;
+#   - Caddy keeps terminating TLS with its own Let's Encrypt certificates;
+#   - ACME HTTP-01 on port 80 keeps working unchanged.
 resource "google_compute_address" "public" {
   name         = "${local.name}-ip"
   project      = var.project_id
   region       = var.region
   address_type = "EXTERNAL"
+}
+
+resource "google_compute_instance_group" "app" {
+  name    = "${local.name}-ig"
+  project = var.project_id
+  zone    = var.zone
+  network = google_compute_network.vpc.id
+
+  instances = [google_compute_instance.app.self_link]
+}
+
+# Probes Caddy on :443 with Host/SNI set to the domain, GET /health, which Caddy
+# proxies to the API. This makes the backend "unhealthy" if either Caddy or the
+# API dies — a TCP check would only see that Caddy's port is open.
+resource "google_compute_https_health_check" "app" {
+  name    = "${local.name}-hc"
+  project = var.project_id
+
+  check_interval_sec  = 10
+  timeout_sec         = 5
+  healthy_threshold   = 2
+  unhealthy_threshold = 3
+
+  port         = 443
+  request_path = "/health"
+  host         = var.domain
+}
+
+resource "google_compute_region_backend_service" "nlb" {
+  name    = "${local.name}-nlb"
+  project = var.project_id
+  region  = var.region
+
+  load_balancing_scheme = "EXTERNAL"
+  protocol              = "UNSPECIFIED" # passthrough: forward raw TCP
+  health_checks         = [google_compute_https_health_check.app.id]
+
+  backend {
+    group = google_compute_instance_group.app.id
+  }
+}
+
+resource "google_compute_forwarding_rule" "lb" {
+  name    = "${local.name}-lb"
+  project = var.project_id
+  region  = var.region
+
+  ip_address            = google_compute_address.public.id
+  ip_protocol           = "TCP"
+  load_balancing_scheme = "EXTERNAL"
+  backend_service       = google_compute_region_backend_service.nlb.id
+
+  # One rule spanning 80-443 covers HTTP and HTTPS — a forwarding rule is billed
+  # hourly, so a second rule would double the LB cost. The firewall below still
+  # admits only 80 and 443, so the ports in between forward to nothing.
+  port_range = "80-443"
 }
 
 # --- firewall -----------------------------------------------------------------
@@ -63,21 +125,8 @@ resource "google_compute_firewall" "allow_https" {
     ports    = ["80", "443"]
   }
 
-  # 443 is UDP as well — HTTP/3.
-  source_ranges = ["0.0.0.0/0"]
-  target_tags   = ["campusdesk-web"]
-}
-
-resource "google_compute_firewall" "allow_http3" {
-  name    = "${local.name}-allow-http3"
-  project = var.project_id
-  network = google_compute_network.vpc.id
-
-  allow {
-    protocol = "udp"
-    ports    = ["443"]
-  }
-
+  # Passthrough NLB preserves client source IPs, so this rule — not the LB — is
+  # the real gate. Only 80/443: no UDP path exists (HTTP/3 dropped with it).
   source_ranges = ["0.0.0.0/0"]
   target_tags   = ["campusdesk-web"]
 }

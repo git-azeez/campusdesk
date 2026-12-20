@@ -6,7 +6,9 @@
 	# single SAN certificate for them and one HTTP-01 challenge covers both.
 	admin off
 	servers {
-		protocols h1 h2 h3
+		# h3 off: public ingress is a TCP passthrough NLB, so UDP/443 never
+		# reaches this box and advertising HTTP/3 would make clients try it.
+		protocols h1 h2
 	}
 	log {
 		output file /data/access.log {

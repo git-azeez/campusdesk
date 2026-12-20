@@ -12,7 +12,7 @@ output "health_url" {
 }
 
 output "vm_public_ip" {
-  description = "Static external IP. Point the DNS A record for the domain here."
+  description = "Static external IP, held by the passthrough Network Load Balancer — the VM itself is internal-only. Point the DNS A records for the domain here."
   value       = google_compute_address.public.address
 }
 

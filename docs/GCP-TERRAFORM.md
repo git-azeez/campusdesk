@@ -2,39 +2,46 @@
 
 **This is the path campusdesk.eu deploys.** An `e2-micro` VM running the web and
 API containers, with **Cloud SQL for Postgres** as the database and **Cloud
-Build** deploying on every push to `main`. The split is deliberate: the database
-gets managed backups, point-in-time recovery and a private IP that never touches
-the internet, while the VM stays inside the Always Free tier because it no longer
-has to host Postgres or compile anything.
+Build** deploying on every push to `main`. The VM has **no external IP**: a
+regional passthrough **Network Load Balancer** holds the only public IP and
+forwards TCP 80/443 to the VM with client source IPs preserved, which also
+satisfies the org policy `constraints/compute.vmExternalIpAccess`. The split is
+deliberate: the database gets managed backups, point-in-time recovery and a
+private IP that never touches the internet, while the VM stays inside the Always
+Free tier because it no longer has to host Postgres or compile anything.
 
 The zero-cost alternative (self-hosted Postgres in a container, images built on
 the VM, no Cloud Build) is in [`DEPLOYMENT.md`](./DEPLOYMENT.md) and `infra/gcp/`.
 Both paths serve the same images and the same `Caddyfile`; only the database and
-the delivery mechanism differ. Choose it only if ~USD 30–40/month is genuinely
+the delivery mechanism differ. Choose it only if ~USD 50–60/month is genuinely
 unavailable, because you then own replication, patching and recovery yourself.
+Note that path B attaches an external IP directly to the VM, so it will not work
+at all in a project where `compute.vmExternalIpAccess` is org-enforced.
 
 ---
 
 ## 1. What this costs
 
 Read this before you apply. The rest of the stack is free-tier eligible; **Cloud
-SQL is not, and it is the whole bill.**
+SQL is not, and neither is the load balancer — together they are the whole
+bill.**
 
 | Item | Spec | Approx. USD / month |
 |---|---|---|
 | Cloud SQL instance | `db-g1-small`, shared core, 1.7 GB | **~25.50** |
 | Cloud SQL storage | 10 GB PD-SSD @ ~0.17/GB | ~1.70 |
 | Cloud SQL backups | first ~10 GB free, then 0.08/GB | ~0–1 |
+| Network Load Balancer | one regional forwarding rule, TCP 80–443, $0.025/hr | **~18.25** |
 | Compute Engine VM | `e2-micro`, us-west1, non-preemptible | **0.00** (Always Free) |
 | Boot disk | 30 GB `pd-standard` | **0.00** (Always Free allowance) |
-| Static external IP | attached to a running instance | 0.00 |
+| Static external IP | held by the forwarding rule above | 0.00 (covered by its hourly fee) |
 | Artifact Registry | first 0.5 GB free, then ~0.10/GB | ~0–2 |
 | Cloud Build | 200 free build-minutes/day, then 0.003/s | ~0–3 |
 | Network egress | Premium Tier, ~0.12/GB to internet | scales with traffic |
 | Secret Manager | 6 secrets, free tier covers it | 0.00 |
 | Cloud Logging / Monitoring | within free allotments | 0.00 |
 
-**Realistic total: roughly USD 30–40/month at low traffic**, and it rises with
+**Realistic total: roughly USD 50–60/month at low traffic**, and it rises with
 egress, not with tenants.
 
 Two ways to reduce it:
@@ -42,7 +49,9 @@ Two ways to reduce it:
 - `cloudsql_tier = "db-custom-1-3840"` is *more* (~USD 50), not less — don't
   reach for it expecting savings.
 - Going back to the self-hosted path in `infra/gcp/` returns the bill to
-  **~USD 0**, at the cost of owning backups, failover and patching yourself.
+  **~USD 0**, at the cost of owning backups, failover and patching yourself —
+  and it needs a VM external IP, which an org-enforced
+  `compute.vmExternalIpAccess` forbids.
 
 `REGIONAL` availability adds a standby and **doubles** the Cloud SQL line. It is
 off by default for that reason.
@@ -199,7 +208,8 @@ rollback path, and it asserts the tag already exists, which it does not yet.
 
 ## 4. DNS and TLS
 
-Point the domain at the static IP Terraform allocated:
+Point the domain at the static IP Terraform allocated for the load balancer (the
+VM itself has none):
 
 ```bash
 terraform output vm_public_ip
@@ -214,8 +224,10 @@ dig +short campusdesk.eu A      # must return the IP above
 terraform output health_url     # then: curl this
 ```
 
-Certificate issuance takes under a minute once DNS resolves. If the site serves
-HTTP only after 10 minutes, check `docker logs campusdesk-proxy` on the VM.
+Certificate issuance takes under a minute once DNS resolves. Until it exists,
+the NLB's HTTPS health check fails and the load balancer answers 503 — that is
+expected on a first boot, not a misconfiguration. If the site still serves HTTP
+only after 10 minutes, check `docker logs campusdesk-proxy` on the VM.
 
 ---
 
@@ -336,11 +348,13 @@ What the Terraform actually enforces, not what is intended:
 | Control | Implementation |
 |---|---|
 | No public database | Cloud SQL has **no public IP**; `ipv4_enabled = false`, reachable only from the peered VPC |
+| No public IP on the VM | The only external IP is held by the passthrough NLB; the VM has no `access_config` at all, which also satisfies the org policy `constraints/compute.vmExternalIpAccess` |
 | Encrypted in transit | `ssl_mode = "ENCRYPTED_ONLY"` on the instance |
 | No public SSH | Firewall allows `:22` only from `35.235.240.0/20` (IAP) and only for identities holding `roles/iap.securedTunnelUser` |
 | Key-based, auditable SSH | OS Login (`enable-oslogin = TRUE`); no project-wide SSH keys |
 | sshd hardened | `PasswordAuthentication no`, `PermitRootLogin no`, `MaxAuthTries 3`, no forwarding |
-| App ports unreachable | Priority-900 **DENY** on 3000/4000/5432 from `0.0.0.0/0`, so only Caddy is public |
+| App ports unreachable | Priority-900 **DENY** on 3000/4000/5432 from `0.0.0.0/0`, so the only public path is NLB → Caddy on 80/443 |
+| Client IPs preserved | The NLB is passthrough, not a proxy: rate limiting and access logs see real client addresses |
 | Least privilege | Two service accounts; the VM holds 6 roles and **no primitive role**. The backup writer role is `objectCreator` — it cannot list, read or delete |
 | Secrets | Generated by Terraform into Secret Manager; never in the repo, never in `terraform output`. The VM renders `.env` at boot with `umask 077` |
 | Tamper-evident boot | Shielded VM: secure boot + vTPM + integrity monitoring |
@@ -369,7 +383,7 @@ Deliberately **not** done, so the gap is visible rather than assumed:
 | `Repository mapping does not exist` on a trigger | The repository is not connected, so the trigger has no v2 repository to point at | Connect the repository and set `github_repository_id` (§3), then re-apply |
 | `Error 400 … invalidFlagName` on the SQL instance | A `database_flags` entry is not in the Cloud SQL Postgres flags list — `statement_timeout`, for example, is not a Cloud SQL flag | Check the flag against the Cloud SQL flags page, then remove or replace it |
 | `Role roles/iap.securedTunnelUser is not supported for this resource` | `iap.googleapis.com` is not enabled in the project, so its roles cannot be granted | `gcloud services enable iap.googleapis.com --project=<project_id>`, or confirm your checkout has the `google_project_service` block in `main.tf`; re-apply. If the API is enabled and the grant still fails, the organization is gating the role — only an org admin can clear that |
-| `Constraint constraints/compute.vmExternalIpAccess violated` | An org policy forbids external IPs on VMs except allow-listed instances | Allow-list the instance at project level — `gcloud org-policies allow compute.vmExternalIpAccess projects/<project_id>/zones/<zone>/instances/<vm-name> --project=<project_id>` — or have the org admin exempt the project; re-apply |
+| `Constraint constraints/compute.vmExternalIpAccess violated` | An org policy forbids external IPs on VMs. This Terraform stack no longer triggers it — the VM has no `access_config` and the NLB holds the public IP — so if you see it you are running the path-B scripts in `infra/gcp/`, which attach an external IP directly to the VM | Use this Terraform path, or have the org admin exempt the project; allow-listing a single instance: `gcloud org-policies allow compute.vmExternalIpAccess projects/<project_id>/zones/<zone>/instances/<vm-name> --project=<project_id>` |
 | Cloud SQL creation hangs ~10 min | Private services access allocation | Normal on first apply in a project |
 | VM boots but no containers | `.env` not rendered | `sudo /opt/campusdesk/render-env.sh` on the VM |
 | API unhealthy, `ECONNREFUSED` on 5432 | VM not in the VPC, or SQL instance still provisioning | Check `terraform output cloudsql_private_ip` and `nc -vz <ip> 5432` from the VM |

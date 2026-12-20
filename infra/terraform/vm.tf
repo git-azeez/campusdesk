@@ -22,12 +22,11 @@ resource "google_compute_instance" "app" {
     }
   }
 
+  # No access_config: the VM has no external IP (org policy
+  # constraints/compute.vmExternalIpAccess forbids one). All public traffic
+  # arrives through the passthrough NLB in network.tf; client IPs are preserved.
   network_interface {
     subnetwork = google_compute_subnetwork.subnet.id
-
-    access_config {
-      nat_ip = google_compute_address.public.address
-    }
   }
 
   service_account {
