@@ -257,7 +257,10 @@ while true; do
         rc=$?
         FAILED="$REQ"
         NEXT_RETRY=$(( $(date +%s) + 300 ))
-        guest_set deploy-error "$REQ (exit $rc) — see $LOG"
+        # No SSH on this box, so ship the log tail back through the guest
+        # attribute (values cap at 512 bytes — keep the tail under that).
+        TAIL=$(tail -c 340 "$LOG" | tr '\n' '~')
+        guest_set deploy-error "$REQ (exit $rc) $TAIL"
         echo "=== FAILED $REQ (exit $rc), retry in 300s ===" >> "$LOG"
       fi
     fi
