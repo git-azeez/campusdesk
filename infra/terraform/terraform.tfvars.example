@@ -24,6 +24,12 @@ deletion_protection   = true
 # Identities allowed to deploy and to SSH over IAP.
 deployer_members = ["user:you@example.com"]
 
+# Cloud Build v2 repository the triggers point at (docs/GCP-TERRAFORM.md §3),
+# e.g. "projects/<project>/locations/<region>/connections/<conn>/repositories/campusdesk".
+# Leave empty until the repository is connected in the console; the three
+# triggers are skipped while it is empty and the manual submit path deploys.
+github_repository_id = ""
+
 labels = {
   app        = "campusdesk"
   managed_by = "terraform"

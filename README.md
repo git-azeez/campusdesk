@@ -199,12 +199,14 @@ cp terraform.tfvars.example terraform.tfvars && $EDITOR terraform.tfvars
 terraform init && terraform plan -out=tf.plan && terraform apply tf.plan
 ```
 
-Two prerequisites Terraform cannot do for you: install the
-[Cloud Build GitHub App](https://github.com/apps/google-cloud-build) on this
-repository, and create the state bucket then uncomment the `backend "gcs"` block
-in `infra/terraform/versions.tf` (`docs/GCP-TERRAFORM.md` §2). If you are applying
-from Cloud Shell, that state bucket is mandatory rather than advisable — the
-session's VM is recycled and local state would be lost with it.
+Two prerequisites Terraform cannot do for you: connect the repository in the
+Cloud Build console so the triggers have a v2 repository to point at
+(`docs/GCP-TERRAFORM.md` §3 — until then the triggers are skipped and the manual
+submit path deploys), and create the state bucket then uncomment the
+`backend "gcs"` block in `infra/terraform/versions.tf` (`docs/GCP-TERRAFORM.md`
+§2). If you are applying from Cloud Shell, that state bucket is mandatory rather
+than advisable — the session's VM is recycled and local state would be lost with
+it.
 
 And the step everyone misses: **`terraform apply` does not deploy the app.** The
 trigger fires on a push, so a fresh project has no images and a VM with nothing
@@ -384,8 +386,8 @@ Three caveats worth knowing before you commit:
   provider-level quota or permission surprises are possible on the first apply.
 - **`cloudbuild.yaml` has not been executed end to end.** The stage graph, image
   names and substitutions are consistent with the Terraform outputs, but no
-  build has run in Cloud Build yet. The GitHub App that triggers it is not
-  installed either.
+  build has run in Cloud Build yet, and the repository connection the triggers
+  need is not established either.
 - **Terraform state is local until you uncomment the GCS backend.** The
   `backend "gcs"` block in `infra/terraform/versions.tf` is commented out because
   the bucket has to exist first. State holds every resource id and the Cloud SQL

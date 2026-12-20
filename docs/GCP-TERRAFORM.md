@@ -146,17 +146,24 @@ minutes; the Cloud SQL instance alone is 5–8 minutes of that.
 `deletion_protection` defaults to **true**, so `terraform destroy` will refuse to
 delete the database until you explicitly flip it. That is deliberate.
 
-### Install the Cloud Build GitHub App first
+### Connect the repository, then switch the triggers on
 
-The three triggers need the Cloud Build GitHub App installed on
-`git-azeez/campusdesk`. Terraform cannot do this for you:
+The triggers are second-generation: each one points at a Cloud Build v2
+repository, and the GitHub App install behind that repository is a browser
+handshake Terraform cannot perform.
 
-1. Go to <https://github.com/apps/google-cloud-build> and install it.
-2. Grant it **only** the `campusdesk` repository, not your whole account.
-3. Re-run `terraform apply`.
+1. Open the connect URL — from the console at *Cloud Build → Triggers → Connect
+   repository* in the trigger region, or from any `Repository mapping does not
+   exist` error — and connect `git-azeez/campusdesk`, granting the Cloud Build
+   GitHub App **only** that repository.
+2. Copy the repository resource name it creates:
+   `gcloud builds repositories list --region="$TF_REGION" --project="$PROJECT_ID"`.
+3. Set `github_repository_id` to that name in `terraform.tfvars` and re-apply;
+   the three triggers appear.
 
-If you skip this, the trigger resources fail with a permissions error and nothing
-else is affected.
+Until the variable is set the triggers are skipped on purpose, so an unconnected
+repository cannot block the rest of the stack; the manual submit path below does
+everything the push trigger would.
 
 ### The first deployment
 
@@ -214,7 +221,8 @@ HTTP only after 10 minutes, check `docker logs campusdesk-proxy` on the VM.
 
 ## 5. The pipeline
 
-Three triggers, three configs:
+Three triggers, three configs. They exist once `github_repository_id` is set
+(§3); before that the manual submit path does the same work:
 
 | Trigger | Event | Config | What it does |
 |---|---|---|---|
@@ -358,7 +366,7 @@ Deliberately **not** done, so the gap is visible rather than assumed:
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `terraform apply` fails on the triggers | Cloud Build GitHub App not installed | §3, then re-apply |
+| `Repository mapping does not exist` on a trigger | The repository is not connected, so the trigger has no v2 repository to point at | Connect the repository and set `github_repository_id` (§3), then re-apply |
 | `Error 400 … invalidFlagName` on the SQL instance | A `database_flags` entry is not in the Cloud SQL Postgres flags list — `statement_timeout`, for example, is not a Cloud SQL flag | Check the flag against the Cloud SQL flags page, then remove or replace it |
 | `Role roles/iap.securedTunnelUser is not supported for this resource` | `iap.googleapis.com` is not enabled in the project, so its roles cannot be granted | `gcloud services enable iap.googleapis.com --project=<project_id>`, or confirm your checkout has the `google_project_service` block in `main.tf`; re-apply. If the API is enabled and the grant still fails, the organization is gating the role — only an org admin can clear that |
 | `Constraint constraints/compute.vmExternalIpAccess violated` | An org policy forbids external IPs on VMs except allow-listed instances | Allow-list the instance at project level — `gcloud org-policies allow compute.vmExternalIpAccess projects/<project_id>/zones/<zone>/instances/<vm-name> --project=<project_id>` — or have the org admin exempt the project; re-apply |
