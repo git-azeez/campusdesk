@@ -7,7 +7,10 @@
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+// CI (cloudbuild.yaml) exports TEST_DATABASE_URL pointing at its throwaway
+// Postgres container; the default below is the local dev instance.
 export const TEST_DATABASE_URL =
+  process.env.TEST_DATABASE_URL ??
   'postgresql://campusdesk:35d18faf6d71c445641d69d096891dc0@localhost:5432/campusdesk_test?schema=public';
 
 process.env.NODE_ENV = 'test';
