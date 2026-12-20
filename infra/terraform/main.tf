@@ -13,9 +13,6 @@ provider "google-beta" {
 locals {
   name = "campusdesk-${var.environment}"
 
-  # raw.githubusercontent base the VM's deploy watcher fetches runtime files from.
-  repo_raw = replace(var.repo_url, "github.com", "raw.githubusercontent.com")
-
   # Roles each service account actually needs — deliberately no primitive roles.
   # A compromised VM should not be able to read another tenant's secrets or
   # reconfigure the database.
@@ -31,7 +28,7 @@ locals {
   build_roles = concat([
     "roles/cloudbuild.builds.builder",
     "roles/artifactregistry.writer",
-    "roles/compute.instanceAdmin.v1", # write the deploy-request metadata key; read the watcher's guest attributes
+    "roles/compute.instanceAdmin.v1", # list the MIG's instances and read the watcher's guest attributes
     "roles/iam.serviceAccountUser",
     "roles/secretmanager.secretAccessor",
     ], var.iap_ssh_enabled ? [

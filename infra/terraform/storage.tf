@@ -48,6 +48,42 @@ resource "google_storage_bucket_iam_member" "vm_backup_writer" {
   member = "serviceAccount:${google_service_account.vm.email}"
 }
 
+# --- deploy channel bucket ------------------------------------------------------
+# The pull-deploy protocol lives here: Cloud Build publishes the runtime files
+# (compose, Caddyfile, deploy.sh, backup.sh) under deploy/<commit-sha>/ and then
+# flips deploy/request.txt. Every MIG instance's watcher polls request.txt and
+# fetches the files for that commit. A bucket — not instance metadata — because
+# MIG instances take their metadata from the template, which cannot change per
+# deploy, and because new/recreated instances find the current request without
+# anyone re-writing it. Only storage.googleapis.com is contacted, which the VMs
+# reach through private Google access with no external IP.
+resource "google_storage_bucket" "deploy" {
+  name          = "${var.project_id}-${var.environment}-deploy"
+  project       = var.project_id
+  location      = var.region
+  storage_class = "STANDARD"
+
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+
+  labels = merge(var.labels, { component = "deploy" })
+}
+
+# Build: writes request.txt and the per-commit payload, overwriting freely.
+resource "google_storage_bucket_iam_member" "build_deploy_writer" {
+  bucket = google_storage_bucket.deploy.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.build.email}"
+}
+
+# VMs: read-only. A compromised instance cannot rewrite what other instances
+# (or it itself, on recreation) will deploy next.
+resource "google_storage_bucket_iam_member" "vm_deploy_reader" {
+  bucket = google_storage_bucket.deploy.name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.vm.email}"
+}
+
 # --- artifact registry --------------------------------------------------------
 # Cloud Build pushes here; the VM pulls from here. Replaces building images on a
 # 1 GB e2-micro, which took 10+ minutes and regularly OOM-killed the Next build.

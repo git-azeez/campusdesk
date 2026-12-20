@@ -24,8 +24,13 @@ async function bootstrap(): Promise<void> {
     .map((o) => o.trim());
   app.enableCors({ origin: corsOrigin, credentials: true });
 
-  // So @nestjs/throttler sees the real client IP behind Caddy.
-  app.getHttpAdapter().getInstance().set('trust proxy', 1);
+  // So @nestjs/throttler sees the real client IP behind the proxy chain. The
+  // count is the number of trusted hops between Express and the client: 1 for
+  // local dev (Caddy only), 2 on GCP (Cloud Load Balancing's GFE + Caddy).
+  // Too high would let clients spoof X-Forwarded-For; too low rate-limits the
+  // proxy's IP instead of the client's.
+  const trustProxy = Number(config.get<string>('TRUST_PROXY', '1'));
+  app.getHttpAdapter().getInstance().set('trust proxy', trustProxy);
 
   app.useGlobalPipes(
     new ValidationPipe({

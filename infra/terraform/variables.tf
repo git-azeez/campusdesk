@@ -116,15 +116,10 @@ variable "iap_ssh_enabled" {
     false in projects where the organization gates the role — the grant then
     fails with "Role roles/iap.securedTunnelUser is not supported for this
     resource" even though iap.googleapis.com is enabled. With false there is no
-    interactive SSH at all; deployment is pull-based (the VM watcher reads the
-    deploy-request metadata key written by Cloud Build), which needs no IAP.
+    interactive SSH at all; deployment is pull-based (the watcher on each MIG
+    instance reads deploy/request.txt from the deploy bucket, written by Cloud
+    Build), which needs no IAP.
   EOT
   type        = bool
   default     = true
-}
-
-variable "repo_url" {
-  description = "Public GitHub repository the VM's deploy watcher fetches runtime files (compose, Caddyfile, deploy.sh, backup.sh) from, at the commit being deployed."
-  type        = string
-  default     = "https://github.com/git-azeez/campusdesk"
 }

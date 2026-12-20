@@ -28,10 +28,11 @@ resource "google_cloudbuild_trigger" "deploy_main" {
   }
 
   substitutions = {
-    _REGION = var.region
-    _ZONE   = var.zone
-    _VM     = google_compute_instance.app.name
-    _DOMAIN = var.domain
+    _REGION        = var.region
+    _ZONE          = var.zone
+    _MIG           = google_compute_instance_group_manager.app.name
+    _DOMAIN        = var.domain
+    _DEPLOY_BUCKET = google_storage_bucket.deploy.name
   }
 
   filename = "cloudbuild.yaml"
@@ -86,10 +87,11 @@ resource "google_cloudbuild_trigger" "deploy_tag" {
   filename = "cloudbuild.deploy.yaml"
 
   substitutions = {
-    _REGION = var.region
-    _ZONE   = var.zone
-    _VM     = google_compute_instance.app.name
-    _DOMAIN = var.domain
+    _REGION        = var.region
+    _ZONE          = var.zone
+    _MIG           = google_compute_instance_group_manager.app.name
+    _DOMAIN        = var.domain
+    _DEPLOY_BUCKET = google_storage_bucket.deploy.name
     # Required at invocation: an immutable commit tag from the registry. There
     # is no mutable `latest` to default to.
     _DEPLOY_TAG = ""
@@ -106,10 +108,10 @@ output "trigger_deploy_main" {
 }
 
 output "trigger_rollback" {
-  description = "Manual rollback command. _DEPLOY_REF is the git ref the VM fetches runtime files from — set it to the same commit as the tag for a true rollback."
+  description = "Manual rollback command. _DEPLOY_REF is the commit whose runtime files the instances fetch from the deploy bucket — set it to the same commit as the tag for a true rollback."
   value       = <<-EOT
     gcloud builds submit --config=cloudbuild.deploy.yaml \
-      --substitutions=_DEPLOY_TAG=<sha>,_DEPLOY_REF=<sha>,_VM=${google_compute_instance.app.name},_ZONE=${var.zone},_DOMAIN=${var.domain},_REGION=${var.region} \
+      --substitutions=_DEPLOY_TAG=<sha>,_DEPLOY_REF=<sha>,_MIG=${google_compute_instance_group_manager.app.name},_ZONE=${var.zone},_DOMAIN=${var.domain},_REGION=${var.region},_DEPLOY_BUCKET=${google_storage_bucket.deploy.name} \
       --project=${var.project_id} .
   EOT
 }

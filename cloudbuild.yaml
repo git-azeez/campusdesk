@@ -5,8 +5,9 @@
 #
 #   gate      lint + typecheck + unit tests + database-backed e2e tests
 #   build     api and web images, in parallel
-#   deploy    write deploy-request to the VM metadata; the VM's watcher pulls
-#             the runtime files + images, migrates and rolls out (no SSH/IAP)
+#   deploy    publish the runtime files to the deploy bucket and flip
+#             deploy/request.txt; every MIG instance's watcher pulls the files +
+#             images, migrates and rolls out (no SSH/IAP, no external IP needed)
 #   verify    scripts/smoke.sh against the live production URL
 #
 # The gate stage must pass before anything is pushed, and verify must pass
@@ -14,7 +15,7 @@
 # failed build, not a successful one.
 #
 # Substitutions are set on the trigger (see docs/GCP-TERRAFORM.md §5):
-#   _REGION _ZONE _VM _DOMAIN
+#   _REGION _ZONE _MIG _DOMAIN _DEPLOY_BUCKET
 # ============================================================================
 
 timeout: 2400s
@@ -27,8 +28,9 @@ options:
 substitutions:
   _REGION: us-west1
   _ZONE: us-west1-a
-  _VM: campusdesk-prod-vm
+  _MIG: campusdesk-prod-mig
   _DOMAIN: campusdesk.eu
+  _DEPLOY_BUCKET: ${PROJECT_ID}-prod-deploy
   _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
   # Tag every image with the commit SHA. The registry enforces tag immutability,
   # so the tag is the deploy identity and the rollback target — there is no
@@ -211,10 +213,14 @@ steps:
     args: ["push", "${_REGISTRY}/web:${_TAG}"]
 
   # --------------------------------------------------------------------------
-  # 6. deploy: no SSH, no IAP. Write `deploy-request` to the VM's instance
-  #    metadata; the watcher on the VM (installed by startup.sh) fetches the
-  #    runtime files from the repo at this commit, pulls the images and rolls
-  #    out. Progress comes back via guest attributes, which the next step polls.
+  # 6. deploy: no SSH, no IAP. Publish this commit's runtime files under
+  #    deploy/<sha>/ in the deploy bucket, then flip deploy/request.txt. The
+  #    watcher on every MIG instance (installed by startup.sh) polls
+  #    request.txt, downloads the files for that commit through private Google
+  #    access, pulls the images and rolls out. Progress comes back via guest
+  #    attributes, which the next step polls for every instance in the group.
+  #    request.txt is written LAST so a watcher can never see a request whose
+  #    payload has not fully landed.
   # --------------------------------------------------------------------------
   - id: trigger-deploy
     name: gcr.io/cloud-builders/gcloud
@@ -224,12 +230,17 @@ steps:
       - -c
       - |
         set -euo pipefail
-        gcloud compute instances add-metadata "${_VM}" \
-          --zone="${_ZONE}" --project="${PROJECT_ID}" \
-          --metadata="deploy-request=${_COMMIT_SHA}:${_TAG}"
-        echo "deploy-request=${_COMMIT_SHA}:${_TAG} written to ${_VM}"
+        BUCKET="gs://${_DEPLOY_BUCKET}"
+        REF="${_COMMIT_SHA}"
+        gcloud storage cp docker-compose.gcp.yml            "$$BUCKET/deploy/$$REF/docker-compose.gcp.yml"
+        gcloud storage cp infra/caddy/Caddyfile             "$$BUCKET/deploy/$$REF/Caddyfile"
+        gcloud storage cp infra/terraform/files/deploy.sh   "$$BUCKET/deploy/$$REF/deploy.sh"
+        gcloud storage cp infra/terraform/files/backup.sh   "$$BUCKET/deploy/$$REF/backup.sh"
+        printf '%s:%s' "$$REF" "${_TAG}" > /workspace/deploy-request.txt
+        gcloud storage cp /workspace/deploy-request.txt     "$$BUCKET/deploy/request.txt"
+        echo "deploy-request $$REF:${_TAG} published to $$BUCKET"
 
-  - id: wait-for-vm
+  - id: wait-for-mig
     name: gcr.io/cloud-builders/gcloud
     waitFor: [trigger-deploy]
     entrypoint: bash
@@ -238,26 +249,46 @@ steps:
       - |
         set -euo pipefail
         REQ="${_COMMIT_SHA}:${_TAG}"
-        # The watcher polls every 15s, then pulls + migrates + rolls out; 15
-        # minutes covers a cold VM. Guest attributes need no IAM on the VM side.
+        # The watchers poll every 15s, then download + pull + migrate + roll
+        # out; 15 minutes covers a cold instance. Every instance in the group
+        # must report the deploy (target_size = 1 today, but the loop scales).
         for i in $(seq 1 60); do
-          OUT=$$(gcloud compute instances get-guest-attributes "${_VM}" \
-                 --zone="${_ZONE}" --project="${PROJECT_ID}" \
-                 --query-path=campusdesk/ --format="value(name,value)" 2>/dev/null || true)
-          if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
-            echo "VM deployed $$REQ after ~$$((i * 15))s"
-            exit 0
+          INSTANCES=$$(gcloud compute instance-groups list-instances "${_MIG}" \
+                       --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                       --format="value(instance)" 2>/dev/null || true)
+          if [[ -z "$$INSTANCES" ]]; then
+            echo "no instances in ${_MIG} yet ($$((i * 15))s elapsed)"
+            sleep 15
+            continue
           fi
-          if echo "$$OUT" | grep -q "^deploy-error[[:space:]]*$$REQ"; then
-            echo "VM reported a deploy failure:" >&2
-            echo "$$OUT" >&2
-            echo "debug: serial console output — gcloud compute instances get-serial-port-output ${_VM} --zone=${_ZONE} --project=${PROJECT_ID}" >&2
+          ALL_DONE=1
+          FAILED=""
+          for inst in $$INSTANCES; do
+            OUT=$$(gcloud compute instances get-guest-attributes "$$inst" \
+                   --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                   --query-path=campusdesk/ --format="value(name,value)" 2>/dev/null || true)
+            if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
+              continue
+            fi
+            if echo "$$OUT" | grep -q "^deploy-error[[:space:]]*$$REQ"; then
+              FAILED="$$FAILED $$inst: $$OUT"
+            fi
+            ALL_DONE=0
+          done
+          if [[ -n "$$FAILED" ]]; then
+            echo "instance(s) reported a deploy failure:" >&2
+            echo "$$FAILED" >&2
+            echo "debug: serial console output — gcloud compute instances get-serial-port-output <instance> --zone=${_ZONE} --project=${PROJECT_ID}" >&2
             exit 1
           fi
-          echo "waiting for the VM to deploy $$REQ ($$((i * 15))s elapsed)"
+          if [[ "$$ALL_DONE" == "1" ]]; then
+            echo "all instances deployed $$REQ after ~$$((i * 15))s"
+            exit 0
+          fi
+          echo "waiting for the MIG to deploy $$REQ ($$((i * 15))s elapsed)"
           sleep 15
         done
-        echo "VM did not report a deploy of $$REQ within 900s" >&2
+        echo "MIG did not report a deploy of $$REQ within 900s" >&2
         exit 1
 
   # --------------------------------------------------------------------------
@@ -266,7 +297,7 @@ steps:
   # --------------------------------------------------------------------------
   - id: smoke
     name: gcr.io/cloud-builders/gcloud
-    waitFor: [wait-for-vm]
+    waitFor: [wait-for-mig]
     entrypoint: bash
     args:
       - -c

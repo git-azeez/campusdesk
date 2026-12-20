@@ -185,21 +185,26 @@ CRONEOF
 chmod 644 /etc/cron.d/campusdesk-prune
 
 # --- 9. deploy watcher --------------------------------------------------------
-# Deployment is pull-based: Cloud Build writes the instance-metadata key
-# `deploy-request` ("<git-ref>:<image-tag>"); this watcher notices, fetches the
-# runtime files for that ref from the public repository, pulls the images and
-# rolls them out. This is the ONLY deploy path when iap_ssh_enabled = false —
-# org-gated projects cannot grant roles/iap.securedTunnelUser, so no SSH exists.
-# The VM never accepts an inbound connection to deploy; everything is outbound.
+# Deployment is pull-based through the deploy bucket: Cloud Build publishes the
+# runtime files under deploy/<commit-sha>/ and then flips deploy/request.txt
+# ("<commit-sha>:<image-tag>"). This watcher notices, downloads the payload with
+# the instance's own service-account token (objectViewer on that bucket, via
+# private Google access — no external IP needed), pulls the images and rolls
+# them out. Every instance in the MIG polls the same object, so new/recreated
+# instances converge on the current release without any per-instance step.
+# This is the ONLY deploy path when iap_ssh_enabled = false — org-gated projects
+# cannot grant roles/iap.securedTunnelUser, so no SSH exists. The instance never
+# accepts an inbound connection to deploy; everything is outbound.
 #
 # Progress is published as guest attributes (campusdesk/deployed-request and
-# campusdesk/deploy-error), which the VM can write without any IAM role and
-# Cloud Build reads back to decide green/red.
+# campusdesk/deploy-error), which the instance can write without any IAM role
+# and Cloud Build reads back to decide green/red.
 cat > "$APP_DIR/deploy-watcher.sh" <<'WATCHEOF'
 #!/usr/bin/env bash
 set -uo pipefail
 APP_DIR=/opt/campusdesk
-REPO_RAW="${repo_raw}"
+DEPLOY_BUCKET="${deploy_bucket}"
+STORAGE="https://storage.googleapis.com/storage/v1/b/$DEPLOY_BUCKET/o"
 MD="http://metadata.google.internal/computeMetadata/v1/instance"
 HDR="Metadata-Flavor: Google"
 LOG=/var/log/campusdesk-deploy.log
@@ -209,17 +214,31 @@ guest_set() {
     "$MD/guest-attributes/campusdesk/$1" >/dev/null || true
 }
 
+# Short-lived OAuth token for this instance's own service account, which is a
+# read-only viewer of the deploy bucket — nothing else.
+gcs_token() {
+  curl -sf -H "$HDR" "$MD/service-accounts/default/token" \
+    | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p'
+}
+
+# gcs_get <url-encoded object path> <token> <outfile>
+gcs_get() {
+  curl -sf -H "Authorization: Bearer $2" "$STORAGE/$1?alt=media" -o "$3"
+}
+
 deploy_request() {
-  local req="$1" ref tag base
+  local req="$1" ref tag base token
   ref="$${req%%:*}"
   tag="$${req#*:}"
-  base="$REPO_RAW/$ref"
-  echo "==> fetching runtime files at $ref"
+  token=$(gcs_token)
+  [[ -n "$token" ]] || { echo "no service-account token"; return 1; }
+  base="deploy%2F$ref%2F"
+  echo "==> fetching runtime files for $ref from gs://$DEPLOY_BUCKET"
   mkdir -p "$APP_DIR/infra/caddy"
-  curl -fsSL "$base/docker-compose.gcp.yml"          -o "$APP_DIR/docker-compose.gcp.yml.new"
-  curl -fsSL "$base/infra/caddy/Caddyfile"           -o "$APP_DIR/infra/caddy/Caddyfile.new"
-  curl -fsSL "$base/infra/terraform/files/deploy.sh" -o "$APP_DIR/deploy.sh.new"
-  curl -fsSL "$base/infra/terraform/files/backup.sh" -o "$APP_DIR/backup.sh.new"
+  gcs_get "$${base}docker-compose.gcp.yml" "$token" "$APP_DIR/docker-compose.gcp.yml.new" || return 1
+  gcs_get "$${base}Caddyfile"              "$token" "$APP_DIR/infra/caddy/Caddyfile.new"  || return 1
+  gcs_get "$${base}deploy.sh"              "$token" "$APP_DIR/deploy.sh.new"              || return 1
+  gcs_get "$${base}backup.sh"              "$token" "$APP_DIR/backup.sh.new"              || return 1
   mv "$APP_DIR/docker-compose.gcp.yml.new" "$APP_DIR/docker-compose.gcp.yml"
   mv "$APP_DIR/infra/caddy/Caddyfile.new"  "$APP_DIR/infra/caddy/Caddyfile"
   mv "$APP_DIR/deploy.sh.new"              "$APP_DIR/deploy.sh"
@@ -232,7 +251,12 @@ deploy_request() {
 FAILED=""
 NEXT_RETRY=0
 while true; do
-  REQ=$(curl -sf -H "$HDR" "$MD/attributes/deploy-request" || true)
+  TOKEN=$(gcs_token)
+  REQ=""
+  if [[ -n "$TOKEN" ]]; then
+    REQ=$(curl -sf -H "Authorization: Bearer $TOKEN" \
+          "$STORAGE/deploy%2Frequest.txt?alt=media" 2>/dev/null | tr -d '\n' || true)
+  fi
   DONE=$(cat "$APP_DIR/.deployed-request" 2>/dev/null || true)
   if [[ -n "$REQ" && "$REQ" != "$DONE" ]]; then
     NOW=$(date +%s)
@@ -272,7 +296,7 @@ chmod 700 "$APP_DIR/deploy-watcher.sh"
 
 cat > /etc/systemd/system/campusdesk-deploy-watcher.service <<UNITEOF
 [Unit]
-Description=CampusDesk metadata-pull deploy watcher
+Description=CampusDesk bucket-pull deploy watcher
 After=network-online.target docker.service
 Wants=network-online.target
 

@@ -60,7 +60,10 @@ services:
       MAIL_FROM: ${MAIL_FROM:-CampusDesk <no-reply@campusdesk.eu>}
       # 1 GB box shared with web and Caddy: keep the V8 heap well under the cap.
       NODE_OPTIONS: --max-old-space-size=320
-      TRUST_PROXY: "1"
+      # Two trusted hops between Express and the client: the ALB's GFE and
+      # Caddy. With 1, req.ip would be the GFE's address and every tenant
+      # would share one rate-limit bucket.
+      TRUST_PROXY: "2"
     volumes:
       - uploads:/var/lib/campusdesk/uploads
     ports:
@@ -120,16 +123,15 @@ services:
       - api
       - web
     ports:
+      # :80 only, and only to the VPC: the global ALB terminates TLS with a
+      # Google-managed certificate and proxies to this port through the GFE
+      # ranges (the sole allow rule in the firewall). No 443 — Caddy runs with
+      # auto_https off behind the LB.
       - "80:80"
-      - "443:443"
-      # No UDP/443: the Caddyfile disables h3 because path A's passthrough NLB
-      # is TCP-only, and advertising HTTP/3 would make clients try a dead port.
     volumes:
       - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-    environment:
-      DOMAIN: ${DOMAIN:-campusdesk.eu}
     mem_limit: 96m
 
 volumes:

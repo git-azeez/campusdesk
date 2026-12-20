@@ -1,13 +1,14 @@
-# CampusDesk edge — automatic HTTPS via Let's Encrypt ($0).
-# DOMAIN is injected from .env; defaults to campusdesk.eu.
+# CampusDesk edge — plain HTTP behind the global Application Load Balancer.
+# TLS terminates at the ALB with a Google-managed certificate (free,
+# auto-renewed); the LB reaches this box on :80 only, and the VPC firewall
+# admits nothing else on that port. So: no certificate management here at all.
 {
-	email admin@{$DOMAIN:campusdesk.eu}
-	# Both apex and www are listed in one site block below, so Caddy obtains a
-	# single SAN certificate for them and one HTTP-01 challenge covers both.
+	auto_https off
 	admin off
 	servers {
-		# h3 off: public ingress is a TCP passthrough NLB, so UDP/443 never
-		# reaches this box and advertising HTTP/3 would make clients try it.
+		# The GFE talks HTTP/1.1 to backends; h2 is enabled for completeness
+		# but there is no TLS on this hop and no h3 anywhere (the ALB has QUIC
+		# disabled to match).
 		protocols h1 h2
 	}
 	log {
@@ -34,9 +35,12 @@
 	}
 }
 
-# --- public entrypoints -------------------------------------------------------
+# --- public entrypoint ----------------------------------------------------------
+# One site for every Host: the ALB's URL map already owns host-based routing
+# (and the HTTP→HTTPS redirect), and the backend serves whichever name the
+# certificate covered. Host-agnostic keeps MIG instances interchangeable.
 
-https://{$DOMAIN:campusdesk.eu}, https://www.{$DOMAIN:campusdesk.eu} {
+:80 {
 	import header
 
 	# Next.js immutable build assets — cache hard, they are content-hashed.
@@ -44,9 +48,7 @@ https://{$DOMAIN:campusdesk.eu}, https://www.{$DOMAIN:campusdesk.eu} {
 	header @static Cache-Control "public, max-age=31536000, immutable"
 
 	handle /api/* {
-		reverse_proxy api:4000 {
-			header_up X-Real-IP {remote_host}
-		}
+		reverse_proxy api:4000
 	}
 
 	handle /health {
@@ -54,9 +56,7 @@ https://{$DOMAIN:campusdesk.eu}, https://www.{$DOMAIN:campusdesk.eu} {
 	}
 
 	handle {
-		reverse_proxy web:3000 {
-			header_up X-Real-IP {remote_host}
-		}
+		reverse_proxy web:3000
 	}
 
 	encode zstd gzip

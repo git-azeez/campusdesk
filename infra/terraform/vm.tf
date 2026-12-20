@@ -13,27 +13,27 @@ resource "google_compute_project_metadata_item" "serial_port_enable" {
   value   = "TRUE"
 }
 
-resource "google_compute_instance" "app" {
-  name         = "${local.name}-vm"
+# --- instance template ---------------------------------------------------------
+resource "google_compute_instance_template" "app" {
+  name_prefix  = "${local.name}-tpl-"
   project      = var.project_id
-  zone         = var.zone
   machine_type = var.machine_type
 
-  allow_stopping_for_update = true
-  can_ip_forward            = false
-
-  boot_disk {
-    initialize_params {
-      image  = data.google_compute_image.ubuntu.self_link
-      size   = var.boot_disk_size_gb
-      type   = "pd-standard" # 30 GB pd-standard is the free allowance; pd-ssd is billed
-      labels = var.labels
-    }
+  disk {
+    # auto_delete = false is required for the MIG's stateful boot disk below:
+    # the disk (docker volumes = uploaded attachments, rendered .env, deployed
+    # markers) survives instance recreation instead of being thrown away.
+    device_name  = "boot"
+    source_image = data.google_compute_image.ubuntu.self_link
+    disk_size_gb = var.boot_disk_size_gb
+    disk_type    = "pd-standard" # 30 GB pd-standard is the free allowance; pd-ssd is billed
+    boot         = true
+    auto_delete  = false
   }
 
-  # No access_config: the VM has no external IP (org policy
+  # No access_config: instances have no external IP (org policy
   # constraints/compute.vmExternalIpAccess forbids one). All public traffic
-  # arrives through the passthrough NLB in network.tf; client IPs are preserved.
+  # arrives through the ALB in network.tf.
   network_interface {
     subnetwork = google_compute_subnetwork.subnet.id
   }
@@ -71,7 +71,7 @@ resource "google_compute_instance" "app" {
 
     # The deploy watcher reports rollout results as guest attributes
     # (campusdesk/deployed-request, campusdesk/deploy-error); without this key
-    # the guest agent refuses the writes and Cloud Build's wait-for-vm step
+    # the guest agent refuses the writes and Cloud Build's wait-for-mig step
     # polls a 404 forever.
     enable-guest-attributes = "TRUE"
 
@@ -83,16 +83,72 @@ resource "google_compute_instance" "app" {
       registry          = "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.images.repository_id}"
       secret_prefix     = local.name
       backup_bucket     = google_storage_bucket.backups.name
+      deploy_bucket     = google_storage_bucket.deploy.name
       instance_name     = google_sql_database_instance.primary.connection_name
       super_admin_email = "owner@${var.domain}"
-      repo_raw          = local.repo_raw
     })
   }
 
   labels = merge(var.labels, { component = "app" })
 
+  # A template is immutable; a new one is created before the MIG version flips.
+  lifecycle {
+    create_before_destroy = true
+  }
+
   depends_on = [
     google_project_iam_member.vm,
     google_secret_manager_secret_version.app,
   ]
+}
+
+# --- managed instance group ----------------------------------------------------
+# target_size = 1 (Always Free e2-micro). Scaling out is a one-line change; the
+# ALB backend, health check and pull-based deploy already speak to the group,
+# not to an individual VM.
+resource "google_compute_instance_group_manager" "app" {
+  name    = "${local.name}-mig"
+  project = var.project_id
+  zone    = var.zone
+
+  base_instance_name = "campusdesk"
+  target_size        = 1
+
+  version {
+    instance_template = google_compute_instance_template.app.id
+    name              = "primary"
+  }
+
+  # The ALB backend service addresses instances by named port.
+  named_port {
+    name = "http"
+    port = 80
+  }
+
+  # Template updates roll proactively: the replacement instance is created and
+  # healthy before the old one is deleted (a few cents of overlap billing on
+  # e2-micro; the Always Free allowance covers only one at a time).
+  update_policy {
+    type                  = "PROACTIVE"
+    minimal_action        = "REPLACE"
+    max_surge_fixed       = 1
+    max_unavailable_fixed = 0
+  }
+
+  # Stateful boot disk: recreation (auto-heal, update, host maintenance) keeps
+  # the instance name and its disk — uploads, rendered .env and the deployed
+  # marker all survive. NEVER delete: the disk outlives even instance deletion.
+  stateful_disk {
+    device_name = "boot"
+    delete_rule = "NEVER"
+  }
+
+  # Recreate an instance whose /health stays broken (container crash-loop the
+  # watcher cannot fix). 600s initial delay covers boot + first deploy; note
+  # that before the very first pipeline deploy there is no healthy backend, so
+  # run the first build promptly after apply.
+  auto_healing_policies {
+    health_check      = google_compute_health_check.app.id
+    initial_delay_sec = 600
+  }
 }

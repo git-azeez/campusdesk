@@ -2,21 +2,23 @@
 # CampusDesk — deploy an image that already exists. No build, no test.
 #
 # This is the rollback path. When production is broken at 2am you do not want to
-# wait for a rebuild; you want to point the VM at a digest you have already
+# wait for a rebuild; you want to point the fleet at a digest you have already
 # verified. Run it manually with the tag to deploy:
 #
 #   gcloud builds submit --config=cloudbuild.deploy.yaml \
-#     --substitutions=_DEPLOY_TAG=abc1234,_DEPLOY_REF=abc1234,_VM=campusdesk-prod-vm,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu \
+#     --substitutions=_DEPLOY_TAG=abc1234,_DEPLOY_REF=<full-commit-sha>,_MIG=campusdesk-prod-mig,_ZONE=us-west1-a,_DOMAIN=campusdesk.eu,_DEPLOY_BUCKET=<project>-prod-deploy \
 #     --project=<project> .
 #
 # Tags are immutable in Artifact Registry, so a given _DEPLOY_TAG always refers
 # to exactly the bytes that were tested when it was pushed. _DEPLOY_REF is the
-# git ref the VM's watcher fetches the runtime files (compose, Caddyfile,
-# deploy.sh) from — set it to the same commit as the tag for a true rollback;
-# it defaults to main.
+# commit whose runtime files (compose, Caddyfile, deploy.sh, backup.sh) the
+# instances fetch from gs://<_DEPLOY_BUCKET>/deploy/<sha>/ — set it to the same
+# commit as the tag for a true rollback. Both are required: the payload only
+# exists for commits the full pipeline has published.
 #
-# No SSH/IAP anywhere: the deploy is written to the VM's instance metadata and
-# the watcher on the VM does the rest, reporting via guest attributes.
+# No SSH/IAP anywhere: the deploy is a single write to deploy/request.txt in the
+# deploy bucket and the watcher on every MIG instance does the rest, reporting
+# via guest attributes.
 # ============================================================================
 
 timeout: 1800s
@@ -28,15 +30,16 @@ options:
 substitutions:
   _REGION: us-west1
   _ZONE: us-west1-a
-  _VM: campusdesk-prod-vm
+  _MIG: campusdesk-prod-mig
   _DOMAIN: campusdesk.eu
+  _DEPLOY_BUCKET: ${PROJECT_ID}-prod-deploy
   _DEPLOY_TAG: ""        # required: an immutable commit tag from the registry
-  _DEPLOY_REF: main
+  _DEPLOY_REF: ""        # required: the full commit SHA whose payload is in the deploy bucket
   _REGISTRY: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/campusdesk
 
 steps:
-  # Fail fast and clearly if the tag was never pushed, rather than letting the VM
-  # pull `latest` and silently roll forward instead of back.
+  # Fail fast and clearly if the tag was never pushed or the runtime payload was
+  # never published, rather than letting the instances retry a doomed fetch.
   - id: assert-tag-exists
     name: gcr.io/cloud-builders/gcloud
     entrypoint: bash
@@ -51,6 +54,11 @@ steps:
           echo ":: list them: gcloud artifacts docker tags list ${_REGISTRY}/api --include-tags" >&2
           exit 1
         fi
+        if [[ -z "${_DEPLOY_REF}" ]]; then
+          echo ":: _DEPLOY_REF is required: the full commit SHA whose runtime files" >&2
+          echo ":: live at gs://${_DEPLOY_BUCKET}/deploy/<sha>/ (set it to the same commit as the tag)" >&2
+          exit 1
+        fi
         for image in api web; do
           if ! gcloud artifacts docker tags list "${_REGISTRY}/$$image" \
                  --include-tags --filter="tag=${_DEPLOY_TAG}" \
@@ -63,6 +71,16 @@ steps:
           fi
         done
         echo "tag ${_DEPLOY_TAG} present for api and web"
+        # The watchers fetch their runtime files from the deploy bucket; the
+        # payload must already be published there by a full pipeline run.
+        for file in docker-compose.gcp.yml Caddyfile deploy.sh backup.sh; do
+          if ! gcloud storage ls "gs://${_DEPLOY_BUCKET}/deploy/${_DEPLOY_REF}/$$file" >/dev/null 2>&1; then
+            echo ":: gs://${_DEPLOY_BUCKET}/deploy/${_DEPLOY_REF}/$$file is missing" >&2
+            echo ":: only commits deployed through cloudbuild.yaml have a payload there" >&2
+            exit 1
+          fi
+        done
+        echo "runtime payload present for ${_DEPLOY_REF}"
 
   - id: trigger-deploy
     name: gcr.io/cloud-builders/gcloud
@@ -72,12 +90,11 @@ steps:
       - -c
       - |
         set -euo pipefail
-        gcloud compute instances add-metadata "${_VM}" \
-          --zone="${_ZONE}" --project="${PROJECT_ID}" \
-          --metadata="deploy-request=${_DEPLOY_REF}:${_DEPLOY_TAG}"
-        echo "deploy-request=${_DEPLOY_REF}:${_DEPLOY_TAG} written to ${_VM}"
+        printf '%s:%s' "${_DEPLOY_REF}" "${_DEPLOY_TAG}" > /workspace/deploy-request.txt
+        gcloud storage cp /workspace/deploy-request.txt "gs://${_DEPLOY_BUCKET}/deploy/request.txt"
+        echo "deploy-request ${_DEPLOY_REF}:${_DEPLOY_TAG} published to gs://${_DEPLOY_BUCKET}"
 
-  - id: wait-for-vm
+  - id: wait-for-mig
     name: gcr.io/cloud-builders/gcloud
     waitFor: [trigger-deploy]
     entrypoint: bash
@@ -87,27 +104,46 @@ steps:
         set -euo pipefail
         REQ="${_DEPLOY_REF}:${_DEPLOY_TAG}"
         for i in $(seq 1 60); do
-          OUT=$$(gcloud compute instances get-guest-attributes "${_VM}" \
-                 --zone="${_ZONE}" --project="${PROJECT_ID}" \
-                 --query-path=campusdesk/ --format="value(name,value)" 2>/dev/null || true)
-          if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
-            echo "VM deployed $$REQ after ~$$((i * 15))s"
-            exit 0
+          INSTANCES=$$(gcloud compute instance-groups list-instances "${_MIG}" \
+                       --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                       --format="value(instance)" 2>/dev/null || true)
+          if [[ -z "$$INSTANCES" ]]; then
+            echo "no instances in ${_MIG} yet ($$((i * 15))s elapsed)"
+            sleep 15
+            continue
           fi
-          if echo "$$OUT" | grep -q "^deploy-error[[:space:]]*$$REQ"; then
-            echo "VM reported a deploy failure:" >&2
-            echo "$$OUT" >&2
+          ALL_DONE=1
+          FAILED=""
+          for inst in $$INSTANCES; do
+            OUT=$$(gcloud compute instances get-guest-attributes "$$inst" \
+                   --zone="${_ZONE}" --project="${PROJECT_ID}" \
+                   --query-path=campusdesk/ --format="value(name,value)" 2>/dev/null || true)
+            if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
+              continue
+            fi
+            if echo "$$OUT" | grep -q "^deploy-error[[:space:]]*$$REQ"; then
+              FAILED="$$FAILED $$inst: $$OUT"
+            fi
+            ALL_DONE=0
+          done
+          if [[ -n "$$FAILED" ]]; then
+            echo "instance(s) reported a deploy failure:" >&2
+            echo "$$FAILED" >&2
             exit 1
           fi
-          echo "waiting for the VM to deploy $$REQ ($$((i * 15))s elapsed)"
+          if [[ "$$ALL_DONE" == "1" ]]; then
+            echo "all instances deployed $$REQ after ~$$((i * 15))s"
+            exit 0
+          fi
+          echo "waiting for the MIG to deploy $$REQ ($$((i * 15))s elapsed)"
           sleep 15
         done
-        echo "VM did not report a deploy of $$REQ within 900s" >&2
+        echo "MIG did not report a deploy of $$REQ within 900s" >&2
         exit 1
 
   - id: smoke
     name: gcr.io/cloud-builders/gcloud
-    waitFor: [wait-for-vm]
+    waitFor: [wait-for-mig]
     entrypoint: bash
     args:
       - -c

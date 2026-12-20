@@ -7,23 +7,30 @@ admissions, library and IT. Staff triage, assign and resolve them against SLAs.
 Administrators publish announcements, maintain a self-service knowledge base and
 read reporting. One deployment serves many institutions, each isolated by tenant.
 
-**Production topology.** The web and API tiers run on a **single GCP `e2-micro`
-VM** in the Always Free tier. The VM has **no external IP** — a regional
-passthrough Network Load Balancer holds the only public IP and forwards TCP
-80/443 to it with client source IPs preserved. **Postgres runs in Cloud SQL**,
-reachable only over the VPC's private IP with `sslmode=require`. Caddy on the VM
-terminates TLS with Let's Encrypt certificates it obtains and renews itself.
-Cloud Build builds the images on every push to `main` and deploys by writing to
-the VM's instance metadata — a watcher on the VM pulls the files and images and
-rolls them out, so nothing ever connects into the VM — then runs the smoke suite
-against the live URL.
+**Production topology.** The web and API tiers run on a **GCP `e2-micro`
+instance** in the Always Free tier, inside a **Managed Instance Group** of
+`target_size = 1` — scaling out is a one-line change, and the group's stateful
+boot disk keeps uploads, the rendered `.env` and the deploy markers across
+instance recreation. The instances have **no external IP** — a **global
+external Application Load Balancer** holds the only public IP, terminates TLS
+with a free, auto-renewed **Google-managed certificate**, and forwards plain
+HTTP on :80 to the group. **Postgres runs in Cloud SQL**, reachable only over
+the VPC's private IP with `sslmode=require`. Caddy on the instances runs
+`auto_https off` and serves :80 only — the firewall admits that port from
+Google's frontend ranges and nothing else. Cloud Build builds the images on
+every push to `main` and deploys by publishing the runtime files to a **GCS
+deploy bucket** and flipping `deploy/request.txt` last — a watcher on every
+instance polls that object and pulls the files and images over private Google
+access, so nothing ever connects into the VMs — then requires every instance
+to report through guest attributes and runs the smoke suite against the live
+URL.
 
-That costs **roughly USD 50–60/month**: Cloud SQL (~$27, no free tier) plus the
-load balancer's forwarding rule (~$18) — the breakdown is in [Cost](#cost). A
-second topology that runs Postgres in a container on the same VM is
-**$0/month** and is documented as [path B](docs/DEPLOYMENT.md); it is the
-fallback, not the default, because you then own replication, patching and
-recovery yourself.
+That costs **roughly USD 65–75/month**: Cloud SQL (~$27, no free tier) plus
+the load balancer's two forwarding rules, 80 and 443 (~$36.5) — the breakdown
+is in [Cost](#cost). A second topology that runs Postgres in a container on
+the same VM is **$0/month** and is documented as
+[path B](docs/DEPLOYMENT.md); it is the fallback, not the default, because you
+then own replication, patching and recovery yourself.
 
 ---
 
@@ -48,8 +55,10 @@ loopback inside the compose network.
 
 That is the local and path-B topology. On path A there is no `db` container at
 all: the API reaches Cloud SQL over the VPC's private IP with `sslmode=require`,
-and the connection string arrives from Secret Manager. Everything above Caddy is
-identical.
+and the connection string arrives from Secret Manager. The edge differs too:
+TLS terminates at the global Application Load Balancer with a Google-managed
+certificate, and Caddy runs `auto_https off`, serving plain HTTP on `:80` for
+the LB alone. Everything behind Caddy is identical.
 
 ## Repository layout
 
@@ -63,9 +72,9 @@ campusdesk/
 │   ├── DEPLOYMENT.md    path B runbook: VM, DNS, TLS, backups, upgrades
 │   └── GCP-TERRAFORM.md path A runbook: cost, Terraform, Cloud Build
 ├── infra/
-│   ├── caddy/        Caddyfile (TLS, headers, routing, compression)
+│   ├── caddy/        Caddyfile (headers, routing, compression; plain HTTP :80 on path A)
 │   ├── gcp/          setup-vm.sh, bootstrap*.sh, deploy.sh, backup.sh
-│   └── terraform/    VPC, Cloud SQL, VM, Secret Manager, Cloud Build
+│   └── terraform/    VPC, Cloud SQL, ALB, MIG, Secret Manager, Cloud Build
 ├── scripts/smoke.sh  end-to-end HTTP smoke test against any environment
 ├── cloudbuild.yaml          path A: push to main → test, build, deploy, smoke
 ├── cloudbuild.preview.yaml  path A: pull request → tests only, deploys nothing
@@ -187,17 +196,19 @@ What runs where:
 | Tier | Host | Notes |
 | ---- | ---- | ----- |
 | Postgres 16 | **Cloud SQL** | `db-g1-small`, private IP only, no public address, PITR backups 03:00 |
-| Ingress | **Passthrough NLB** | the only public IP; TCP 80/443 → VM, client IPs preserved |
-| NestJS API | **VM**, container | `127.0.0.1:4000`, capped at 320 MB |
-| Next.js web | **VM**, container | `127.0.0.1:3000`, capped at 280 MB |
-| Caddy edge | **VM**, container | the only container the NLB forwards to, capped at 96 MB |
+| Ingress | **Global Application Load Balancer** | the only public IP; TLS via a Google-managed certificate, HTTP :80 redirected to HTTPS, backends health-checked on `/health` |
+| NestJS API | **MIG instance**, container | `127.0.0.1:4000`, capped at 320 MB |
+| Next.js web | **MIG instance**, container | `127.0.0.1:3000`, capped at 280 MB |
+| Caddy edge | **MIG instance**, container | plain HTTP `:80` — the only port the LB forwards to, open only to the GFE ranges — capped at 96 MB |
 
 Everything as code. `terraform apply` creates the VPC, the private service
-access range Cloud SQL peers into, the Shielded VM, Secret Manager entries, the
-backup bucket and Artifact Registry; Cloud Build then deploys on every push to
-`main` and runs the smoke suite against the live site. The VM never builds an
-image — it pulls one Cloud Build already tested. Full runbook:
-**[docs/GCP-TERRAFORM.md](docs/GCP-TERRAFORM.md)**.
+access range Cloud SQL peers into, the instance template and Managed Instance
+Group (Shielded VM, stateful boot disk, auto-healing), the global Application
+Load Balancer and its Google-managed certificate, Secret Manager entries, the
+backup and deploy buckets and Artifact Registry; Cloud Build then deploys on
+every push to `main` and runs the smoke suite against the live site. The
+instances never build an image — they pull one Cloud Build already tested.
+Full runbook: **[docs/GCP-TERRAFORM.md](docs/GCP-TERRAFORM.md)**.
 
 ```bash
 cd infra/terraform
@@ -215,16 +226,19 @@ than advisable — the session's VM is recycled and local state would be lost wi
 it.
 
 And the step everyone misses: **`terraform apply` does not deploy the app.** The
-trigger fires on a push, so a fresh project has no images and a VM with nothing
-running. Point DNS at the VM first, then submit the pipeline once by hand —
-`terraform output first_deploy_command` prints it with the substitutions filled
-in. DNS has to come first because the pipeline's last stage smokes the live
-domain and would report red otherwise (`docs/GCP-TERRAFORM.md` §3).
+trigger fires on a push, so a fresh project has no images and MIG instances with
+nothing running. Point DNS at the load balancer's IP first — the Google-managed
+certificate cannot even start provisioning until the A records for
+`campusdesk.eu` and `www` resolve to it — wait for it to go ACTIVE, then submit
+the pipeline once by hand: `terraform output first_deploy_command` prints it
+with the substitutions filled in. DNS has to come first because the pipeline's
+last stage smokes the live domain and would report red otherwise
+(`docs/GCP-TERRAFORM.md` §3–4).
 
-**This path costs roughly USD 50–60/month**: Cloud SQL (`db-g1-small`, which has
-no free tier) plus the load balancer forwarding rule (the VM itself has no
-external IP, which the org policy forbids). The breakdown, and how to reduce it,
-is in [docs/GCP-TERRAFORM.md §1](docs/GCP-TERRAFORM.md#1-what-this-costs).
+**This path costs roughly USD 65–75/month**: Cloud SQL (`db-g1-small`, which
+has no free tier) plus the load balancer's two forwarding rules (the instances
+have no external IP, which the org policy forbids). The breakdown, and how to
+reduce it, is in [docs/GCP-TERRAFORM.md §1](docs/GCP-TERRAFORM.md#1-what-this-costs).
 
 Pipelines:
 
@@ -323,22 +337,24 @@ Path A, the topology this project deploys:
 
 | Item                                         | Cost      |
 | -------------------------------------------- | --------- |
-| e2-micro (2 shared vCPU, 1 GB) us-west1-a    | $0 (Always Free, 1 per project) |
+| e2-micro (2 shared vCPU, 1 GB) us-west1-a    | $0 (Always Free, 1 per project; the MIG runs `target_size = 1`) |
 | 30 GB pd-standard boot disk                  | $0 (Always Free allowance)      |
-| Static external IP on the NLB                | $0 while the forwarding rule runs (its hourly fee below covers it) |
-| Passthrough NLB — one forwarding rule, TCP 80–443 | ~$18/month ($0.025/hr; the VM has no external IP, org policy forbids one) |
+| Global static anycast IP on the ALB          | $0 while the forwarding rules run (their hourly fee below covers it) |
+| Global Application Load Balancer — two forwarding rules (80 + 443) | ~$36.50/month ($0.025/hr each; the instances have no external IP, org policy forbids one) |
+| ALB data processing                          | ~$0.008/GB  |
 | Egress to browsers                           | $0 (Always Free 1 GB/mo; typical traffic for a university portal is under this) |
 | Cloud SQL `db-g1-small` + 10 GB SSD          | ~$27/month |
 | Cloud SQL backups beyond the free allowance  | ~$0–1     |
 | Artifact Registry beyond 0.5 GB              | ~$0–2     |
 | Cloud Build beyond 200 min/day               | ~$0–3     |
 | Domain campusdesk.eu                         | already purchased |
-| TLS certificate                              | $0 (Let's Encrypt via Caddy) |
-| **Total — path A**                            | **~$50–60/month** |
+| TLS certificate                              | $0 (Google-managed, issued and auto-renewed by the ALB) |
+| **Total — path A**                            | **~$65–75/month** |
 
 Path B is the same stack with Postgres in a container on the VM instead of Cloud
-SQL, and with images built on the VM instead of in Cloud Build. Drop those four
-billed rows and it is **$0/month**:
+SQL, and with images built on the VM instead of in Cloud Build. Drop the billed
+rows — the load balancer, Cloud SQL, the registry and the build minutes — and it
+is **$0/month**:
 
 | Item                                        | Cost      |
 | ------------------------------------------- | --------- |
@@ -379,12 +395,17 @@ Three caveats worth knowing before you commit:
 - **No email delivery by default.** `SMTP_HOST` is empty, so notifications are
   in-app only and the mailer logs instead of sending. Point it at any SMTP
   provider when you have one.
-- **Single VM, single region, no HA.** One machine failing means downtime. On
-  path A the *data* survives that: Cloud SQL is a separate instance with PITR
-  backups plus the nightly off-box `pg_dump`, so replacing the VM is a
-  `terraform apply` and a redeploy. On path B the database is on the same machine
-  as the app, and `docs/DEPLOYMENT.md` backups are your only recovery path.
-  Neither path replicates.
+- **Single instance, single region, no HA.** The MIG runs `target_size = 1`,
+  so one machine failing means downtime until its auto-healing policy
+  recreates it (raising `target_size` is a one-line change, but the second
+  instance leaves the Always Free tier). On path A the *data* survives that:
+  Cloud SQL is a separate instance with PITR backups plus the nightly off-box
+  `pg_dump`, and the MIG's stateful boot disk (`delete_rule = NEVER`) keeps
+  uploaded attachments and the rendered `.env` across instance recreation, so a
+  replaced instance comes back on the current release with no redeploy. On
+  path B the database is on the same machine as the app, and
+  `docs/DEPLOYMENT.md` backups are your only recovery path. Neither path
+  replicates.
 - **SLA breach is evaluated lazily on read** plus a manual/scheduled
   `POST /internal/sla-sweep` (guarded by `X-Internal-Token`). There is no
   background scheduler dependency in the image; cron the sweep.
@@ -405,10 +426,11 @@ Three caveats worth knowing before you commit:
   instance name, so bootstrap the bucket (`docs/GCP-TERRAFORM.md` §2) and
   uncomment it before the first real apply.
 - **The edge has been validated, not exercised.** `caddy validate` passes with no
-  warnings and host matching was confirmed in a container, but no Let's Encrypt
-  certificate has been issued for campusdesk.eu and the full
-  `--profile proxy` stack has not served real traffic. It binds 80/443, so it was
-  verified by configuration rather than by running it.
+  warnings and host matching was confirmed in a container, but no Google-managed
+  certificate has been issued for campusdesk.eu (issuance requires the DNS A
+  records to point at the load balancer first) and the full `--profile proxy`
+  stack has not served real traffic. On path A Caddy binds `:80` only — TLS is
+  the ALB's job — so it was verified by configuration rather than by running it.
 - **Docker images build, and nothing else has been asserted about them.** Both
   images were built and the API image inspected (no `.env`, correct `/app`), but
   neither has been run as a container against a database.

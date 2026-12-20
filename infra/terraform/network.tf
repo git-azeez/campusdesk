@@ -43,100 +43,148 @@ resource "google_service_networking_connection" "private" {
   depends_on              = [google_project_service.required]
 }
 
-# --- public ingress: passthrough Network Load Balancer -------------------------
+# --- public ingress: global Application Load Balancer --------------------------
 # The org policy constraints/compute.vmExternalIpAccess forbids external IPs on
-# VMs, so the VM is internal-only and this regional external passthrough NLB
-# holds the sole public IP. Passthrough (not an HTTP(S) proxy LB) because:
-#   - client source IPs are preserved, so the API's rate limiting stays correct;
-#   - Caddy keeps terminating TLS with its own Let's Encrypt certificates;
-#   - ACME HTTP-01 on port 80 keeps working unchanged.
-resource "google_compute_address" "public" {
+# VMs, so instances are internal-only and this external ALB holds the sole
+# public IP. L7 proxy (not passthrough):
+#   - TLS terminates at the LB with a Google-managed certificate (free,
+#     auto-renewed); Caddy behind it serves plain HTTP on :80;
+#   - client IPs survive via X-Forwarded-For — the API sets `trust proxy`, so
+#     rate limiting stays correct;
+#   - backends are the MIG's instances, health-checked over HTTP /health.
+#
+# Cost note: an HTTP(S) LB needs one forwarding rule per protocol — 80 (the
+# HTTPS redirect) and 443 — so this is two rules at ~USD 0.025/hr each
+# (~USD 36.5/month total) plus ~USD 0.008/GB data processing. The previous
+# passthrough NLB was one rule (~USD 18.25/month). See docs/GCP-TERRAFORM.md §1.
+resource "google_compute_global_address" "public" {
   name         = "${local.name}-ip"
   project      = var.project_id
-  region       = var.region
   address_type = "EXTERNAL"
+  ip_version   = "IPV4"
 }
 
-resource "google_compute_instance_group" "app" {
-  name    = "${local.name}-ig"
+# Google-managed certificate: issuance requires the domain's A records to point
+# at the LB IP below (see docs/GCP-TERRAFORM.md §4 for the DNS order of ops).
+resource "google_compute_managed_ssl_certificate" "main" {
+  name    = "${local.name}-cert"
   project = var.project_id
-  zone    = var.zone
-  network = google_compute_network.vpc.id
 
-  instances = [google_compute_instance.app.self_link]
+  managed {
+    domains = [var.domain, "www.${var.domain}"]
+  }
 }
 
-# Probes Caddy on :443 with Host/SNI set to the domain, GET /health, which Caddy
-# proxies to the API. This makes the backend "unhealthy" if either Caddy or the
-# API dies — a TCP check would only see that Caddy's port is open.
-# REGIONAL health check, because NetLB backend services accept regional health
-# checks only ("NetLB supports regional health checks only"); the legacy
-# google_compute_https_health_check is always global.
-resource "google_compute_region_health_check" "app" {
+# HTTP /health on port 80, straight into Caddy, which proxies it to the API —
+# "unhealthy" if either Caddy or the API dies. Doubles as the MIG's
+# auto-healing check.
+resource "google_compute_health_check" "app" {
   name    = "${local.name}-hc"
   project = var.project_id
-  region  = var.region
 
   check_interval_sec  = 10
   timeout_sec         = 5
   healthy_threshold   = 2
   unhealthy_threshold = 3
 
-  https_health_check {
-    port         = 443
+  http_health_check {
+    port         = 80
     request_path = "/health"
     host         = var.domain
   }
 }
 
-resource "google_compute_region_backend_service" "nlb" {
-  name    = "${local.name}-nlb"
+resource "google_compute_backend_service" "app" {
+  name    = "${local.name}-backend"
   project = var.project_id
-  region  = var.region
 
-  load_balancing_scheme = "EXTERNAL"
-  protocol              = "UNSPECIFIED" # passthrough: forward raw TCP
-  health_checks         = [google_compute_region_health_check.app.id]
+  protocol      = "HTTP"
+  port_name     = "http"
+  timeout_sec   = 60 # 10 MB uploads on a slow link need more than the 30s default
+  health_checks = [google_compute_health_check.app.id]
 
   backend {
-    group = google_compute_instance_group.app.id
-    # NetLB requires CONNECTION balancing; the UTILIZATION default is only
-    # valid for proxy load balancers and the API rejects it here.
-    balancing_mode = "CONNECTION"
+    group           = google_compute_instance_group_manager.app.instance_group
+    balancing_mode  = "UTILIZATION"
+    max_utilization = 0.8
   }
 }
 
-resource "google_compute_forwarding_rule" "lb" {
-  name    = "${local.name}-lb"
+resource "google_compute_url_map" "lb" {
+  name    = "${local.name}-urlmap"
   project = var.project_id
-  region  = var.region
 
-  ip_address            = google_compute_address.public.id
-  ip_protocol           = "TCP"
-  load_balancing_scheme = "EXTERNAL"
-  backend_service       = google_compute_region_backend_service.nlb.id
+  # Caddy on each instance splits /api/* and /* internally; one backend is
+  # enough and keeps the routing story in one place.
+  default_service = google_compute_backend_service.app.id
+}
 
-  # One rule spanning 80-443 covers HTTP and HTTPS — a forwarding rule is billed
-  # hourly, so a second rule would double the LB cost. The firewall below still
-  # admits only 80 and 443, so the ports in between forward to nothing.
-  port_range = "80-443"
+resource "google_compute_target_https_proxy" "https" {
+  name    = "${local.name}-https-proxy"
+  project = var.project_id
+
+  url_map          = google_compute_url_map.lb.id
+  ssl_certificates = [google_compute_managed_ssl_certificate.main.id]
+
+  # HTTP/3 would terminate at Google's edge (no UDP path to the VMs); left off
+  # so behavior matches what the backend actually serves.
+  quic_override = "DISABLE"
+}
+
+# Port 80 exists only to bounce clients to HTTPS.
+resource "google_compute_url_map" "http_redirect" {
+  name    = "${local.name}-http-redirect"
+  project = var.project_id
+
+  default_url_redirect {
+    https_redirect         = true
+    redirect_response_code = "MOVED_PERMANENTLY_DEFAULT"
+    strip_query            = false
+  }
+}
+
+resource "google_compute_target_http_proxy" "http" {
+  name    = "${local.name}-http-proxy"
+  project = var.project_id
+
+  url_map = google_compute_url_map.http_redirect.id
+}
+
+resource "google_compute_global_forwarding_rule" "https" {
+  name    = "${local.name}-lb-443"
+  project = var.project_id
+
+  ip_address = google_compute_global_address.public.id
+  target     = google_compute_target_https_proxy.https.id
+  port_range = "443"
+}
+
+resource "google_compute_global_forwarding_rule" "http" {
+  name    = "${local.name}-lb-80"
+  project = var.project_id
+
+  ip_address = google_compute_global_address.public.id
+  target     = google_compute_target_http_proxy.http.id
+  port_range = "80"
 }
 
 # --- firewall -----------------------------------------------------------------
 # Default-deny for anything not listed: GCP networks drop unsolicited inbound.
-resource "google_compute_firewall" "allow_https" {
-  name    = "${local.name}-allow-https"
+
+# The ALB is a proxy: traffic to instances comes only from Google's frontend
+# ranges (load balancing + health probes share them). Nothing else can reach
+# :80 — there is no 0.0.0.0/0 rule anymore, and the VMs have no external IP.
+resource "google_compute_firewall" "allow_http_lb" {
+  name    = "${local.name}-allow-http-lb"
   project = var.project_id
   network = google_compute_network.vpc.id
 
   allow {
     protocol = "tcp"
-    ports    = ["80", "443"]
+    ports    = ["80"]
   }
 
-  # Passthrough NLB preserves client source IPs, so this rule — not the LB — is
-  # the real gate. Only 80/443: no UDP path exists (HTTP/3 dropped with it).
-  source_ranges = ["0.0.0.0/0"]
+  source_ranges = ["130.211.0.0/22", "35.191.0.0/16"]
   target_tags   = ["campusdesk-web"]
 }
 
@@ -159,20 +207,8 @@ resource "google_compute_firewall" "allow_ssh_iap" {
   target_tags   = ["campusdesk-ssh"]
 }
 
-# Health checks come from Google's probe ranges only.
-resource "google_compute_firewall" "allow_health" {
-  name    = "${local.name}-allow-health"
-  project = var.project_id
-  network = google_compute_network.vpc.id
-
-  allow {
-    protocol = "tcp"
-    ports    = ["80", "443"]
-  }
-
-  source_ranges = ["130.211.0.0/22", "35.191.0.0/16"]
-  target_tags   = ["campusdesk-web"]
-}
+# Health checks come from the same Google frontend ranges as LB traffic, which
+# allow_http_lb above already admits on :80; no separate rule needed.
 
 # Belt and braces: even if a container is tricked into binding 0.0.0.0, the
 # app ports stay unreachable from outside the VPC.
