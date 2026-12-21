@@ -103,7 +103,7 @@ steps:
       - |
         set -euo pipefail
         REQ="${_DEPLOY_REF}:${_DEPLOY_TAG}"
-        for i in $(seq 1 60); do
+        for i in $(seq 1 100); do
           INSTANCES=$$(gcloud compute instance-groups list-instances "${_MIG}" \
                        --zone="${_ZONE}" --project="${PROJECT_ID}" \
                        --format="value(instance)" 2>/dev/null || true)
@@ -138,7 +138,7 @@ steps:
           echo "waiting for the MIG to deploy $$REQ ($$((i * 15))s elapsed)"
           sleep 15
         done
-        echo "MIG did not report a deploy of $$REQ within 900s" >&2
+        echo "MIG did not report a deploy of $$REQ within 1500s" >&2
         exit 1
 
   - id: smoke
