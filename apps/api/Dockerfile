@@ -32,6 +32,11 @@ COPY --from=build --chown=app:app /app/node_modules ./node_modules
 COPY --from=build --chown=app:app /app/dist ./dist
 COPY --from=build --chown=app:app /app/package.json ./package.json
 COPY --from=build --chown=app:app /app/prisma ./prisma
+# Pre-baked guard: resolve every external require in dist/ against the PRUNED
+# node_modules. A devDependency leak (the seed's faker import crash-looped the
+# production container twice) fails the image build right here instead of on
+# the VM, where there is no SSH and the only window is the GCS diag bundle.
+RUN node -e 'const fs=require("fs"),path=require("path"),mods=new Set();!function walk(d){for(const f of fs.readdirSync(d)){const p=path.join(d,f);if(fs.statSync(p).isDirectory())walk(p);else if(f.endsWith(".js"))for(const m of fs.readFileSync(p,"utf8").matchAll(/require\("([^".][^"]*)"\)/g)){const s=m[1];mods.add(s.startsWith("@")?s.split("/").slice(0,2).join("/"):s.split("/")[0])}}}("dist");let bad=0;for(const m of mods){try{require.resolve(m)}catch(e){console.error("MISSING MODULE:",m);bad++}}if(bad){console.error(bad+" module(s) required by dist/ are absent after prune");process.exit(1)}console.log("module scan ok: "+mods.size+" external requires resolve")'
 USER app
 EXPOSE 4000
 HEALTHCHECK --interval=15s --timeout=5s --retries=10 --start-period=40s \

@@ -6,7 +6,6 @@
  *  - always ensures the env SUPER_ADMIN exists
  * Prints every demo credential to stdout at the end.
  */
-import type { Faker } from '@faker-js/faker';
 import {
   Audience,
   NotificationType,
@@ -31,16 +30,25 @@ import {
   SeedTicket,
 } from './data';
 
-// @faker-js/faker is a devDependency: `npm prune --omit=dev` removes it from
-// the production image, so a top-level import crashes the container CMD with
-// MODULE_NOT_FOUND before the API ever starts. Faker is only used on the
-// demo-seed path, which never runs in production (SEED_DEMO=false) — load it
-// lazily, after that gate.
-let faker: Faker;
-function loadFaker(): void {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  faker = require('@faker-js/faker').faker;
-  faker.seed(42);
+// The demo seed runs inside the production image (the container CMD executes
+// bootstrap.js when SEED_DEMO=true), where devDependencies have been pruned —
+// so it must not require anything outside `dependencies`. It previously used
+// @faker-js/faker for seeded ints/bools and crash-looped the container with
+// MODULE_NOT_FOUND. A deterministic mulberry32 PRNG gives the same stable
+// demo data with zero dependencies.
+let prngState = 42 >>> 0;
+function rand(): number {
+  prngState = (prngState + 0x6d2b79f5) >>> 0;
+  let t = prngState;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function randInt(min: number, max: number): number {
+  return min + Math.floor(rand() * (max - min + 1));
+}
+function randBool(): boolean {
+  return rand() < 0.5;
 }
 
 const BCRYPT_ROUNDS = 10;
@@ -62,7 +70,6 @@ export async function bootstrap(
     console.log('[seed] SEED_DEMO is not "true" — skipping demo data');
     return;
   }
-  loadFaker();
   const existing = await prisma.institution.count();
   if (existing > 0) {
     console.log(
@@ -222,9 +229,9 @@ export async function bootstrap(
         body: k.body,
         excerpt: k.excerpt,
         isPublished: true,
-        views: faker.number.int({ min: 12, max: 340 }),
+        views: randInt(12, 340),
         authorId:
-          staffPool[faker.number.int({ min: 0, max: staffPool.length - 1 })].id,
+          staffPool[randInt(0, staffPool.length - 1)].id,
       },
     });
   }
@@ -265,7 +272,7 @@ async function seedTicket(
   args: SeedTicketArgs,
 ): Promise<void> {
   const { ticket: t, studentId, staffId } = args;
-  const createdAt = daysAgo(t.daysAgo + faker.number.int({ min: 0, max: 20 }));
+  const createdAt = daysAgo(t.daysAgo + randInt(0, 20));
   const dueAt = new Date(createdAt.getTime() + args.slaHours * 3_600_000);
 
   const assignedAt =
@@ -340,7 +347,7 @@ async function seedTicket(
         title: `Ticket ${created.ref} assigned to you`,
         body: t.title,
         link: `/tickets/${created.id}`,
-        readAt: faker.datatype.boolean() ? new Date() : null,
+        readAt: randBool() ? new Date() : null,
       },
     });
   }
@@ -422,7 +429,7 @@ async function seedTicket(
         title: `New comment on ${created.ref}`,
         body: t.staffComment.slice(0, 140),
         link: `/tickets/${created.id}`,
-        readAt: faker.datatype.boolean() ? new Date() : null,
+        readAt: randBool() ? new Date() : null,
       },
     });
   }
