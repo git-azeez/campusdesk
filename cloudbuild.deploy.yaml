@@ -118,10 +118,10 @@ steps:
             OUT=$$(gcloud compute instances get-guest-attributes "$$inst" \
                    --zone="${_ZONE}" --project="${PROJECT_ID}" \
                    --query-path=campusdesk/ --format="value(name,value)" 2>/dev/null || true)
-            if echo "$$OUT" | grep -q "^deployed-request[[:space:]]*$$REQ$$"; then
+            if echo "$$OUT" | grep -q "deployed-request[[:space:]]*$$REQ$$"; then
               continue
             fi
-            if echo "$$OUT" | grep -q "^deploy-error[[:space:]]*$$REQ"; then
+            if echo "$$OUT" | grep -q "deploy-error[[:space:]]*$$REQ"; then
               FAILED="$$FAILED $$inst: $$OUT"
             fi
             ALL_DONE=0

@@ -7,13 +7,61 @@
 #
 # Zero-downtime-ish: compose recreates only the containers whose image changed.
 # Downtime is a few seconds per service.
+#
+# On ANY failure this ships a diagnostics bundle (docker logs, ps, memory,
+# dmesg) to gs://$BACKUP_BUCKET/diag/ — there is no SSH on this box, and the
+# guest-attribute tail alone cannot show why a container crash-loops. Read it
+# from Cloud Shell with:  gcloud storage cat gs://<bucket>/diag/deploy-fail-*.log
 # ============================================================================
 set -euo pipefail
 
 APP_DIR=/opt/campusdesk
 cd "$APP_DIR"
 
-[[ -f .env ]] || { echo "no $APP_DIR/.env — run render-env.sh first" >&2; exit 1; }
+# --- failure diagnostics ------------------------------------------------------
+diag() {
+  set +e
+  local rc="$1" out=/tmp/campusdesk-diag.log stamp token
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  {
+    echo "== campusdesk deploy failure rc=$rc tag=${IMAGE_TAG:-unset} host=$(hostname) at $stamp"
+    echo; echo "== free -m";                free -m
+    echo; echo "== df -h /";                df -h /
+    echo; echo "== docker ps -a";           docker ps -a
+    echo; echo "== compose network";        docker network inspect campusdesk_default 2>&1 | grep -E '"Name"|"Subnet"'
+    echo; echo "== dmesg tail (OOM check)"; dmesg 2>/dev/null | tail -30
+    echo; echo "== docker logs campusdesk-api (tail 300)"
+    docker logs --tail=300 campusdesk-api 2>&1
+    echo; echo "== docker logs campusdesk-web (tail 60)"
+    docker logs --tail=60 campusdesk-web 2>&1
+    echo; echo "== docker logs campusdesk-proxy (tail 60)"
+    docker logs --tail=60 campusdesk-proxy 2>&1
+    echo; echo "== docker inspect campusdesk-api (state)"
+    docker inspect campusdesk-api --format 'ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} Error={{.State.Error}} Restarting={{.State.Restarting}} RestartCount={{.RestartCount}}' 2>&1
+  } > "$out" 2>&1
+
+  # The VM's service account holds roles/storage.objectCreator on the backup
+  # bucket — enough to PUT a new object, which is all this needs.
+  if [[ -n "${BACKUP_BUCKET:-}" ]]; then
+    token="$(curl -sf -H 'Metadata-Flavor: Google' \
+      http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
+      | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')"
+    if [[ -n "$token" ]] && curl -sf -X POST \
+        -H "Authorization: Bearer $token" -H 'Content-Type: text/plain' \
+        --data-binary @"$out" \
+        "https://storage.googleapis.com/upload/storage/v1/b/$BACKUP_BUCKET/o?uploadType=media&name=diag%2Fdeploy-fail-$stamp.log" \
+        >/dev/null; then
+      # Last line on stderr so it lands in the deploy-error guest attribute.
+      echo "diag uploaded: gs://$BACKUP_BUCKET/diag/deploy-fail-$stamp.log" >&2
+    else
+      echo "diag upload FAILED — bundle kept at $out" >&2
+    fi
+  fi
+  exit "$rc"
+}
+trap 'diag $?' ERR
+
+[[ -f .env ]] || { echo "no $APP_DIR/.env — run render-env.sh first" >&2; diag 1; }
 
 # .env carries generated secrets, and a secret may contain any printable
 # character — sourcing the file as shell code dies with "syntax error near
@@ -33,11 +81,14 @@ done < .env
 # No mutable `latest` exists — the registry enforces tag immutability, so the
 # tag must come from the watcher (IMAGE_TAG=<sha> deploy.sh) or from .env,
 # which the watcher keeps pinned to the last successfully deployed tag.
-IMAGE_TAG="${IMAGE_TAG:?IMAGE_TAG must be set to an immutable commit tag (in .env or the environment)}"
+if [[ -z "${IMAGE_TAG:-}" ]]; then
+  echo "IMAGE_TAG must be set to an immutable commit tag (in .env or the environment)" >&2
+  diag 1
+fi
 export IMAGE_TAG
 
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.gcp.yml}"
-[[ -f "$COMPOSE_FILE" ]] || { echo "missing $APP_DIR/$COMPOSE_FILE" >&2; exit 1; }
+[[ -f "$COMPOSE_FILE" ]] || { echo "missing $APP_DIR/$COMPOSE_FILE" >&2; diag 1; }
 
 compose() { docker compose --env-file .env -f "$COMPOSE_FILE" --profile proxy "$@"; }
 
@@ -82,5 +133,4 @@ done
 
 echo "!! API did not become healthy within 150s" >&2
 compose ps >&2
-docker logs --tail=100 campusdesk-api >&2 || true
-exit 1
+diag 1
