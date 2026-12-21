@@ -15,8 +15,20 @@ cd "$APP_DIR"
 
 [[ -f .env ]] || { echo "no $APP_DIR/.env — run render-env.sh first" >&2; exit 1; }
 
-# shellcheck disable=SC1091
-set -a; . ./.env; set +a
+# .env carries generated secrets, and a secret may contain any printable
+# character — sourcing the file as shell code dies with "syntax error near
+# unexpected token" on values containing >, $ or quotes (this is what the
+# watcher's exit 2 was). Parse KEY=VALUE lines without evaluating them instead;
+# docker compose --env-file reads the file directly and never goes through a
+# shell, so exporting here is only for this script's own use.
+# Environment wins over .env: the watcher invokes `IMAGE_TAG=<tag> deploy.sh`
+# and the IMAGE_TAG pinned in .env (the reboot path) must not override that.
+while IFS= read -r line; do
+  [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+  key="${line%%=*}"
+  [[ -n "${!key+x}" ]] && continue
+  export "$key=${line#*=}"
+done < .env
 
 # No mutable `latest` exists — the registry enforces tag immutability, so the
 # tag must come from the watcher (IMAGE_TAG=<sha> deploy.sh) or from .env,

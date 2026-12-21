@@ -27,7 +27,14 @@ die() { say "FATAL: $*"; exit 1; }
 
 # --- 0. configuration ---------------------------------------------------------
 [[ -f "${APP_DIR}/.env" ]] || die "${APP_DIR}/.env missing"
-set -a; . "${APP_DIR}/.env"; set +a
+# Parse .env without evaluating it: secret values may contain characters (> ,
+# $, quotes) that break `source` — see deploy.sh for the full story.
+while IFS= read -r line; do
+  [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+  key="${line%%=*}"
+  [[ -n "${!key+x}" ]] && continue
+  export "$key=${line#*=}"
+done < "${APP_DIR}/.env"
 
 [[ -n "${DATABASE_URL:-}" ]] || die "DATABASE_URL is empty"
 if [[ -z "${BACKUP_BUCKET:-}" ]]; then
