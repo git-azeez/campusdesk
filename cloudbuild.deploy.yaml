@@ -51,7 +51,7 @@ steps:
         # exact immutable tag, so refuse to run without one.
         if [[ -z "${_DEPLOY_TAG}" || "${_DEPLOY_TAG}" == "latest" ]]; then
           echo ":: _DEPLOY_TAG is required and must be an immutable commit tag" >&2
-          echo ":: list them: gcloud artifacts docker tags list ${_REGISTRY}/api --include-tags" >&2
+          echo ":: list them: gcloud artifacts docker images list ${_REGISTRY}/api --include-tags" >&2
           exit 1
         fi
         if [[ -z "${_DEPLOY_REF}" ]]; then
@@ -59,14 +59,18 @@ steps:
           echo ":: live at gs://${_DEPLOY_BUCKET}/deploy/<sha>/ (set it to the same commit as the tag)" >&2
           exit 1
         fi
+        # `artifacts docker tags list` has no --include-tags flag (that check
+        # failed with "unrecognized arguments" on every invocation). Use
+        # `images list --include-tags`, whose value(tags) column is the
+        # comma-joined tag list per image, and match the tag exactly.
         for image in api web; do
-          if ! gcloud artifacts docker tags list "${_REGISTRY}/$$image" \
-                 --include-tags --filter="tag=${_DEPLOY_TAG}" \
-                 --format="value(tag)" --project="${PROJECT_ID}" | grep -q "${_DEPLOY_TAG}"; then
+          TAGS=$$(gcloud artifacts docker images list "${_REGISTRY}/$$image" \
+                  --include-tags --format="value(tags)" --project="${PROJECT_ID}" \
+                  | tr ',' '\n' || true)
+          if ! echo "$$TAGS" | grep -qx "${_DEPLOY_TAG}"; then
             echo ":: tag ${_DEPLOY_TAG} does not exist for $$image" >&2
             echo ":: available tags:" >&2
-            gcloud artifacts docker tags list "${_REGISTRY}/$$image" \
-              --include-tags --format="value(tag)" --project="${PROJECT_ID}" >&2 || true
+            echo "$$TAGS" | sort -u >&2 || true
             exit 1
           fi
         done
