@@ -52,7 +52,11 @@ services:
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?missing}
       SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-}
       SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-}
-      SEED_DEMO: "false"
+      # Demo tenant for live client walkthroughs. Self-disabling: bootstrap.js
+      # skips the demo seed once ANY institution exists, so this seeds
+      # Northfield University exactly once (on the first deploy against an
+      # empty database) and is a no-op on every later boot.
+      SEED_DEMO: "true"
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
