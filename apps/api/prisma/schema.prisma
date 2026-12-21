@@ -5,6 +5,11 @@
 
 generator client {
   provider = "prisma-client-js"
+  // The runtime image is node:20-alpine (musl + OpenSSL 3). Without this, the
+  // engine target is auto-detected at `prisma generate` time and — with no
+  // openssl CLI in the build stage — the wrong (OpenSSL 1.1) engine ships and
+  // dies at load with "Error loading shared library libssl.so.1.1".
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
 }
 
 datasource db {

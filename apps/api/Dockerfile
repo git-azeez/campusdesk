@@ -1,6 +1,10 @@
 # ---- deps -------------------------------------------------------------------
 FROM node:20-alpine AS deps
 WORKDIR /app
+# openssl must be present when prisma generate runs: it probes `openssl version`
+# to pick the engine target, and on failure silently ships an OpenSSL-1.1
+# engine that cannot load on Alpine's OpenSSL 3 ("Error loading shared library").
+RUN apk add --no-cache openssl
 COPY package*.json ./
 COPY prisma ./prisma
 RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
@@ -21,7 +25,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     PORT=4000 \
     UPLOAD_DIR=/var/lib/campusdesk/uploads
-RUN apk add --no-cache curl tini \
+RUN apk add --no-cache curl tini openssl \
     && addgroup -S app && adduser -S app -G app \
     && mkdir -p /var/lib/campusdesk/uploads && chown -R app:app /var/lib/campusdesk
 COPY --from=build --chown=app:app /app/node_modules ./node_modules
