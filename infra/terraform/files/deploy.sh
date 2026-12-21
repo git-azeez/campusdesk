@@ -13,13 +13,21 @@
 # guest-attribute tail alone cannot show why a container crash-loops. Read it
 # from Cloud Shell with:  gcloud storage cat gs://<bucket>/diag/deploy-fail-*.log
 # ============================================================================
-set -euo pipefail
+# -E (errtrace) is load-bearing: without it the ERR trap is NOT inherited by
+# shell functions, and `compose up` is a function call — the failure that this
+# whole diag path exists for would exit silently (proven on the VM: trap never
+# fired, no bundle, no upload, guest attribute showed only compose's error).
+set -Eeuo pipefail
 
 APP_DIR=/opt/campusdesk
 cd "$APP_DIR"
 
 # --- failure diagnostics ------------------------------------------------------
 diag() {
+  # Clear the trap first: with -E it is inherited by this function, and the
+  # bundle below runs commands that legitimately fail (docker logs on
+  # containers that never started) — each would re-enter diag recursively.
+  trap - ERR
   set +e
   local rc="$1" out=/tmp/campusdesk-diag.log stamp token
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
