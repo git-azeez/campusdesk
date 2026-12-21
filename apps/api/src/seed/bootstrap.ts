@@ -6,7 +6,7 @@
  *  - always ensures the env SUPER_ADMIN exists
  * Prints every demo credential to stdout at the end.
  */
-import { faker } from '@faker-js/faker';
+import type { Faker } from '@faker-js/faker';
 import {
   Audience,
   NotificationType,
@@ -31,7 +31,17 @@ import {
   SeedTicket,
 } from './data';
 
-faker.seed(42);
+// @faker-js/faker is a devDependency: `npm prune --omit=dev` removes it from
+// the production image, so a top-level import crashes the container CMD with
+// MODULE_NOT_FOUND before the API ever starts. Faker is only used on the
+// demo-seed path, which never runs in production (SEED_DEMO=false) — load it
+// lazily, after that gate.
+let faker: Faker;
+function loadFaker(): void {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  faker = require('@faker-js/faker').faker;
+  faker.seed(42);
+}
 
 const BCRYPT_ROUNDS = 10;
 
@@ -52,6 +62,7 @@ export async function bootstrap(
     console.log('[seed] SEED_DEMO is not "true" — skipping demo data');
     return;
   }
+  loadFaker();
   const existing = await prisma.institution.count();
   if (existing > 0) {
     console.log(
