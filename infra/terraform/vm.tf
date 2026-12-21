@@ -138,7 +138,7 @@ resource "google_compute_instance_group_manager" "app" {
     max_unavailable_fixed = 1
   }
 
-  # Stateful boot disk: recreation (auto-heal, update, host maintenance) keeps
+  # Stateful boot disk: recreation (template update, host maintenance) keeps
   # the instance name and its disk — uploads, rendered .env and the deployed
   # marker all survive. NEVER delete: the disk outlives even instance deletion.
   stateful_disk {
@@ -146,12 +146,13 @@ resource "google_compute_instance_group_manager" "app" {
     delete_rule = "NEVER"
   }
 
-  # Recreate an instance whose /health stays broken (container crash-loop the
-  # watcher cannot fix). 600s initial delay covers boot + first deploy; note
-  # that before the very first pipeline deploy there is no healthy backend, so
-  # run the first build promptly after apply.
-  auto_healing_policies {
-    health_check      = google_compute_health_check.app.id
-    initial_delay_sec = 600
-  }
+  # Deliberately NO auto_healing_policies. The only meaningful health check is
+  # the LB's :80 /health, which cannot pass before a deploy succeeds — and a
+  # cold deploy (startup script + image pulls + migrate on an e2-micro) takes
+  # far longer than any sane initial delay. Health-gated auto-healing therefore
+  # recreated the instance mid-deploy, forever: a boot loop that also wiped the
+  # guest attributes the pipeline reports progress through. Recreating the VM
+  # cannot fix app-level breakage anyway — same stateful disk, same .env, same
+  # images. Process-level recovery is already handled inside the guest by
+  # docker restart policies and the systemd deploy watcher.
 }

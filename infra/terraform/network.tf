@@ -76,8 +76,8 @@ resource "google_compute_managed_ssl_certificate" "main" {
 }
 
 # HTTP /health on port 80, straight into Caddy, which proxies it to the API —
-# "unhealthy" if either Caddy or the API dies. Doubles as the MIG's
-# auto-healing check.
+# "unhealthy" if either Caddy or the API dies. Used by the ALB backend service
+# only; the MIG deliberately has no auto-healing policy (see vm.tf).
 resource "google_compute_health_check" "app" {
   name    = "${local.name}-hc"
   project = var.project_id

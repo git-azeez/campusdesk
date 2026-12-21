@@ -203,7 +203,7 @@ What runs where:
 
 Everything as code. `terraform apply` creates the VPC, the private service
 access range Cloud SQL peers into, the instance template and Managed Instance
-Group (Shielded VM, stateful boot disk, auto-healing), the global Application
+Group (Shielded VM, stateful boot disk), the global Application
 Load Balancer and its Google-managed certificate, Secret Manager entries, the
 backup and deploy buckets and Artifact Registry; Cloud Build then deploys on
 every push to `main` and runs the smoke suite against the live site. The
@@ -396,8 +396,8 @@ Three caveats worth knowing before you commit:
   in-app only and the mailer logs instead of sending. Point it at any SMTP
   provider when you have one.
 - **Single instance, single region, no HA.** The MIG runs `target_size = 1`,
-  so one machine failing means downtime until its auto-healing policy
-  recreates it (raising `target_size` is a one-line change, but the second
+  so one machine failing means downtime until the group recreates it
+  (raising `target_size` is a one-line change, but the second
   instance leaves the Always Free tier). On path A the *data* survives that:
   Cloud SQL is a separate instance with PITR backups plus the nightly off-box
   `pg_dump`, and the MIG's stateful boot disk (`delete_rule = NEVER`) keeps

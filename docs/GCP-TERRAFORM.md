@@ -268,9 +268,10 @@ certificate sits in `PROVISIONING` forever:
 
 Until the certificate is `ACTIVE` and an instance has deployed, the ALB has no
 healthy backend and answers 502/503 — that is expected on a fresh project, not
-a misconfiguration. Note the auto-healing policy's 600 s initial delay also
-means the MIG will not recreate an instance for having no healthy `/health`
-before the very first pipeline deploy; run that build promptly after applying.
+a misconfiguration. The MIG has no auto-healing policy (health-gated
+recreation boot-looped instances mid-deploy — see the comment in `vm.tf`), so
+an instance is never recreated for being unhealthy; the deploy watcher retries
+on its own.
 If the site still fails after the certificate is `ACTIVE` and a deploy has
 reported green, check backend health:
 
@@ -382,8 +383,8 @@ The instance disk is deliberately **not** snapshotted. What lives on it —
 ticket attachment uploads in the `uploads` named volume — is the one thing not
 covered by the layers above: if the disk is lost, attachments uploaded since
 the last deploy are gone with it. The MIG's stateful boot disk
-(`delete_rule = NEVER`) preserves it across instance *recreation* — auto-heal,
-template updates, host maintenance — but that is durability, not backup. TLS
+(`delete_rule = NEVER`) preserves it across instance *recreation* — template
+updates, host maintenance — but that is durability, not backup. TLS
 material no longer lives on the instances at all: the Google-managed
 certificate belongs to the load balancer and renews itself. To add daily
 snapshots back, re-add a `google_compute_resource_policy` with a
