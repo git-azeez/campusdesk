@@ -138,3 +138,17 @@ volumes:
   uploads:
   caddy-data:
   caddy-config:
+
+# Docker's default bridge pool increments from 172.17.0.0/16, so the
+# auto-assigned subnet for this project network lands on 172.18.0.0/20 —
+# exactly where GCP carved Cloud SQL's private IP out of the Private Services
+# Access range. The local bridge route then hijacks every packet to the
+# database and Prisma dies with P1001 "can't reach database server". Pin a
+# subnet that cannot collide: the VPC subnet is 10.20.0.0/20, docker0 is
+# 172.17.0.0/16, PSA is 172.18.0.0/16. Keep in sync with the one-time network
+# repair in infra/terraform/files/deploy.sh.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 192.168.231.0/24

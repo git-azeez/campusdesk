@@ -41,6 +41,18 @@ COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.gcp.yml}"
 
 compose() { docker compose --env-file .env -f "$COMPOSE_FILE" --profile proxy "$@"; }
 
+# One-time repair: before the compose file pinned its subnet, the project
+# network auto-assigned 172.18.0.0/20 out of Docker's default pool — the same
+# range GCP carved Cloud SQL's private IP from, so the local bridge hijacked
+# every packet to the database (Prisma P1001). Tear the stale network down only
+# when it disagrees with the pinned subnet; the next compose command recreates
+# it. Keep in sync with networks.default.ipam in docker-compose.gcp.yml.
+NET_SUBNET="$(docker network inspect campusdesk_default --format '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)"
+if [[ -n "$NET_SUBNET" && "$NET_SUBNET" != "192.168.231.0/24" ]]; then
+  echo "==> recreating project network: ${NET_SUBNET} overlaps the Cloud SQL private range"
+  compose down --remove-orphans
+fi
+
 echo "==> authenticating to ${IMAGE_REGISTRY%%/*}"
 gcloud auth configure-docker "${IMAGE_REGISTRY%%/*}" --quiet
 
