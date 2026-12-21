@@ -125,14 +125,17 @@ resource "google_compute_instance_group_manager" "app" {
     port = 80
   }
 
-  # Template updates roll proactively: the replacement instance is created and
-  # healthy before the old one is deleted (a few cents of overlap billing on
-  # e2-micro; the Always Free allowance covers only one at a time).
+  # Template updates roll by RECREATE, which GCP requires for stateful MIGs —
+  # and the stateful boot disk cannot be attached to two VMs at once, so there
+  # is no surge: each instance is deleted and recreated on its own disk, one at
+  # a time. With target_size = 1 that means a brief downtime during a template
+  # change; the disk (uploads, .env, markers) survives it.
   update_policy {
     type                  = "PROACTIVE"
     minimal_action        = "REPLACE"
-    max_surge_fixed       = 1
-    max_unavailable_fixed = 0
+    replacement_method    = "RECREATE"
+    max_surge_fixed       = 0
+    max_unavailable_fixed = 1
   }
 
   # Stateful boot disk: recreation (auto-heal, update, host maintenance) keeps

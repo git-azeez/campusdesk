@@ -52,9 +52,10 @@ bill.**
 egress and ALB data processing, not with tenants. An HTTP(S) load balancer
 needs one forwarding rule per protocol, which is why the ALB line is double
 the old passthrough NLB's single rule (~USD 18.25): port 80 exists purely to
-bounce clients to HTTPS. During a proactive MIG update two instances overlap
-briefly (`max_surge = 1`) — a few cents, since Always Free covers only one
-`e2-micro` at a time.
+bounce clients to HTTPS. A stateful MIG cannot surge during updates — the
+stateful boot disk cannot be attached to two VMs at once — so updates recreate
+each instance in place on its own disk (`max_surge = 0`), which costs nothing
+extra but means a brief downtime window with `target_size = 1`.
 
 Two ways to reduce it:
 
