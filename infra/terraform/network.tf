@@ -73,11 +73,6 @@ resource "google_compute_managed_ssl_certificate" "main" {
   managed {
     domains = [var.domain, "www.${var.domain}"]
   }
-
-  # Deliberately no create_before_destroy: the name is fixed (no name_prefix
-  # support), so creating before destroying would collide with itself. To force
-  # a re-issue, destroy the 443 chain (forwarding rule → proxy → cert) with
-  # targeted destroys and re-apply — see docs/GCP-TERRAFORM.md §4.
 }
 
 # HTTP /health on port 80, straight into Caddy, which proxies it to the API —
