@@ -260,6 +260,22 @@ certificate sits in `PROVISIONING` forever:
      --format="value(managed.status)" --project=$PROJECT_ID   # → ACTIVE
    ```
 
+   To force a fresh issuance (rarely needed — provisioning retries on its own,
+   and a stuck `PROVISIONING` is a DNS problem, not a certificate problem),
+   destroy the 443 chain in dependency order and re-apply. Deleting the
+   certificate alone fails with `RESOURCE_IN_USE` while the HTTPS proxy
+   references it, and create-before-destroy is impossible because the name is
+   fixed. HTTPS is down for the minute or two between the two commands; port 80
+   keeps redirecting.
+
+   ```bash
+   terraform destroy \
+     -target=google_compute_global_forwarding_rule.https \
+     -target=google_compute_target_https_proxy.https \
+     -target=google_compute_managed_ssl_certificate.main
+   terraform apply
+   ```
+
 5. Submit the first deploy (§3), then:
 
    ```bash
