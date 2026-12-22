@@ -28,7 +28,7 @@ import {
 
 export const SITE_NAME = 'CampusDesk';
 export const SITE_URL = 'https://campusdesk.eu';
-export const SUPPORT_EMAIL = 'hello@campusdesk.eu';
+export const SUPPORT_EMAIL = 'contact@campusdesk.eu';
 export const SECURITY_EMAIL = 'security@campusdesk.eu';
 export const LEGAL_ENTITY = 'CampusDesk Software (sole trader, registered in the Netherlands)';
 export const UPDATED_AT = '19 December 2026';

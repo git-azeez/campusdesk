@@ -98,7 +98,7 @@ export function StatusChecker() {
             {latest?.ok
               ? `Health endpoint responded in ${latest.latencyMs} ms${latest.detail?.db ? ` · database ${latest.detail.db}` : ''}${latest.detail?.version ? ` · version ${latest.detail.version}` : ''}`
               : latest
-                ? 'The platform may be undergoing maintenance or experiencing an incident. If it persists, email hello@campusdesk.eu and we will confirm.'
+                ? 'The platform may be undergoing maintenance or experiencing an incident. If it persists, email contact@campusdesk.eu and we will confirm.'
                 : 'Pinging the health endpoint…'}
           </p>
         </div>

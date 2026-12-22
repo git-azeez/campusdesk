@@ -20,7 +20,7 @@ export default function StatusPage() {
       <PageHeader
         kicker="System status"
         title="Platform health, live"
-        lead="Your browser pings the health endpoint directly every 60 seconds — nothing is cached, nothing is stored. If this page shows red while your institution is working normally, the issue may be local to your network; email hello@campusdesk.eu and we will confirm."
+        lead="Your browser pings the health endpoint directly every 60 seconds — nothing is cached, nothing is stored. If this page shows red while your institution is working normally, the issue may be local to your network; email contact@campusdesk.eu and we will confirm."
       />
       <div className="cd-container py-12 lg:py-16">
         <StatusChecker />

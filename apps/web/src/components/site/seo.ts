@@ -40,7 +40,7 @@ export function organizationLd() {
     '@id': `${SITE_URL}/#organization`,
     name: SITE_NAME,
     url: SITE_URL,
-    email: 'hello@campusdesk.eu',
+    email: 'contact@campusdesk.eu',
     areaServed: 'EU',
     description:
       'CampusDesk builds a multi-tenant student service desk for universities, colleges and schools in the European Union.',
